@@ -1,6 +1,6 @@
 # Pubky Market data model specification
 
-_Version 0.2.1. Wire format identical to the marketplace records of `pubky-app-specs` `0.6.2-marketplace.16`, plus the shipping profile record (with its optional `source`) and the optional `shippingProfileId`, `shippingZones` and `shipsToCountries` members, all additive; `schemaVersion` stays `1`._
+_Version 0.3.0. Wire format identical to the marketplace records of `pubky-app-specs` `0.6.2-marketplace.16`, plus the shipping profile record (with its optional `source`) and the optional `shippingProfileId`, `shippingZones` and `shipsToCountries` members, all additive; `schemaVersion` stays `1`._
 
 ## Table of Contents
 
