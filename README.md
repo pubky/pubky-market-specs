@@ -48,6 +48,8 @@ match PubkyMarketObject::from_uri(&uri, blob)? {
 
 The `openapi` feature derives `utoipa::ToSchema` for the record types.
 
+Version `0.3.0` adds `pub source: Option<PubkyMarketShippingProfileSource>` to `PubkyMarketShippingProfile`. Because `PubkyMarketShippingProfile` is an exhaustive public struct, existing Rust struct literals must add `source: None`. JSON serialization and deserialization remain backward-compatible (`schemaVersion` stays `1`): payloads from `0.2.0` that omit `source` deserialize with `source: None`, and `None` is omitted when serializing.
+
 ## npm
 
 `cargo run --bin bundle_specs_npm` builds the package into `pkg/` (it needs `wasm-pack` and node); `npm pack` in `pkg/` produces the tarball to depend on.
