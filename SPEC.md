@@ -1,6 +1,6 @@
 # Pubky Market data model specification
 
-_Version 0.3.0. Wire format identical to the marketplace records of `pubky-app-specs` `0.6.2-marketplace.16`, plus the shipping profile record (with its optional `source`) and the optional `shippingProfileId`, `shippingZones` and `shipsToCountries` members, all additive; `schemaVersion` stays `1`._
+_Version 0.3.0. Wire format identical to the marketplace records of `pubky-app-specs` `0.6.2-marketplace.16`, plus the shipping profile record (with its optional `source` and closed-world `flat_free_over` / `per_item_free_over` rate variants), the collection record, and the optional `announcement`, `maxQuantityPerOrder`, `stockDisplay`, `shippingProfileId`, `shippingZones`, and `shipsToCountries` members; `schemaVersion` stays `1`._
 
 ## Table of Contents
 
@@ -9,6 +9,7 @@ _Version 0.3.0. Wire format identical to the marketplace records of `pubky-app-s
 - [Data Models](#data-models)
   - [PubkyMarketShop](#pubkymarketshop)
   - [PubkyMarketListing](#pubkymarketlisting)
+  - [PubkyMarketCollection](#pubkymarketcollection)
   - [PubkyMarketShippingProfile](#pubkymarketshippingprofile)
   - [PubkyMarketDrop](#pubkymarketdrop)
   - [PubkyMarketReview](#pubkymarketreview)
@@ -72,6 +73,7 @@ Every record lives under the `pubky.app` app directory of its owner's homeserver
 | `deliveryAssumeDays` | Integer | Days after shipment when delivery is assumed (the transaction service has no carrier feed). | Optional. Whole days, 1–60. Absent means the transaction service's configured default applies. Absent fields are not serialized. |
 | `shipsToCountries` | Array | Countries the shop ships to. | Optional. Up to 250 unique uppercase ISO 3166-1 alpha-2 codes. A limit on top of the pricing: the transaction service prices each order from the profile or listing zones and also refuses a destination outside this list. Absent means the zones alone decide. Absent fields are not serialized. |
 | `autoCompleteDays` | Integer | Days after delivery when the order completes unless a return is opened. | Optional. Whole days, 1–60. Absent means the transaction service's configured default applies. Absent fields are not serialized. |
+| `announcement` | Object | Portable merchant announcement banner or ticker notice. | Optional. `{ text, href?, updatedAt }`: `text` trimmed 1–160 characters without control, Unicode line/paragraph separator, or BiDi override characters; optional `href` (1–512 chars, no whitespace/control/BiDi chars/backslashes) must be a relative store path (`/path`, never protocol-relative `//`) or strict lowercase `https://` URL with a valid host and no `@`/credentials in authority (clients MUST enforce exact same-origin before navigating to an `https://` `href`); `updatedAt` ISO-8601 datetime with offset. Absent fields are not serialized. |
 
 **`transactionService` semantics:** when present, clients MUST resolve transactional commands (checkout, offers, bids, orders) for this shop against this authority, falling back to their configured default when absent. Two different services may register the same public listing — the shop record is the seller's declaration of which one is authoritative.
 
@@ -113,6 +115,8 @@ Every record lives under the `pubky.app` app directory of its owner's homeserver
 | `adultOnly`          | Boolean  | Adult-content flag.                      | Required.                                                                                                          |
 | `shippingProfileId`  | String   | Id of the seller's shipping profile that prices this listing. | Optional. Path-safe entity id. Mutually exclusive with `shippingZones`. Requires `physical` fulfillment. The profile must use the listing's currency and exponent (enforced by the transaction service). Absent fields are not serialized. |
 | `shippingZones`      | Array    | Zones that price this listing alone.     | Optional. Same rules as a profile's `zones` (see [PubkyMarketShippingProfile](#pubkymarketshippingprofile)). Mutually exclusive with `shippingProfileId`. Requires `physical` fulfillment. Amounts are in the listing's currency and exponent. Absent fields are not serialized. |
+| `maxQuantityPerOrder` | Integer | Per-order maximum unit quantity cap.     | Optional. Whole units, 1–100. Per-order cap enforced on checkout and offers (not a Sybil-resistant lifetime per-buyer cap). Absent fields are not serialized. |
+| `stockDisplay`       | String   | Declared stock-visibility policy.        | Optional. Closed-world enum: `"exact"`, `"bands"`, or `"hidden"` (mirrors `PubkyMarketDrop.stockDisplay`). Absent defaults to `"exact"`; enforcement is server-side. Absent fields are not serialized. |
 
 **Zone pricing:** a listing with `shippingProfileId` or `shippingZones` is priced by zone. A reader that understands zones prices the listing from them and ignores `shippingOptions` for pricing. `shippingOptions` must still satisfy its own rules (non-empty with `physical`), so a zone-priced listing carries an option that readers predating zones can parse and price. Writers set it to the value `legacy_shipping_option` (wasm `legacyShippingOption`) computes: a `free` or `flat` option at the highest, over the zones, of each zone's cheapest first-unit price, with the widest delivery estimate. The format does not check that it matches: the zones are authoritative, and the entry only decides what readers predating zones show and charge. Readers that predate zones ignore the new members and price that option alone, which cannot express zone differences or per-unit charges. A new `pricing` kind is never added to `shippingOptions`, whose enum is closed.
 
@@ -121,6 +125,35 @@ Every record lives under the `pubky.app` app directory of its owner's homeserver
 **Validation Notes:**
 
 - The `listing_id` in the URI must be a valid **Timestamp ID** and must match the record's `listingId` field.
+
+---
+
+### PubkyMarketCollection
+
+**Description:** Represents a merchant-curated collection of listings on the seller's homeserver. All fields are serialized in camelCase and unknown top-level members are ignored when parsing and are not written back.
+
+**URI:** `/pub/pubky.app/marketplace/v1/collections/:collection_id.json`
+
+| **Field**       | **Type** | **Description**                              | **Validation Rules**                                                                                                      |
+| --------------- | -------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `schemaVersion` | Integer  | Marketplace contract version.                | Required. Must be `1`.                                                                                                    |
+| `recordType`    | String   | Record discriminator.                        | Required. Must be `"collection"`.                                                                                         |
+| `ownerPubky`    | String   | Pubky of the seller.                         | Required. 52-character z-base-32 pubky.                                                                                   |
+| `revision`      | Integer  | Record revision.                             | Required. Positive safe integer.                                                                                          |
+| `createdAt`     | String   | Creation datetime.                           | Required. ISO-8601 with offset (`Z` or `±HH:MM`).                                                                         |
+| `updatedAt`     | String   | Last-update datetime.                        | Required. ISO-8601 with offset. Must not precede `createdAt`.                                                             |
+| `collectionId`  | String   | Collection identifier.                       | Required. Path-safe entity ID (1–128 chars of `[A-Za-z0-9_-]`); must equal `:collection_id` in the record path (without `.json`). |
+| `name`          | String   | Collection display name.                     | Required. Trimmed. Length: 1–80 characters.                                                                               |
+| `description`   | String   | Collection description.                      | Required (may be empty). Trimmed. Maximum length: 1000 characters.                                                        |
+| `listingIds`    | Array    | Seller's explicit listing IDs.               | Required (may be empty). Up to 200 unique path-safe entity IDs.                                                           |
+| `coverMediaUrl` | String   | Collection cover image URI.                  | Optional. Must be a Pubky marketplace v1 URI. Absent fields are not serialized.                                           |
+| `slug`          | String   | URL-safe storefront slug.                    | Optional. Lowercase kebab-case identifier (`[a-z0-9]+(-[a-z0-9]+)*`), 1–80 characters. Absent fields are not serialized.  |
+| `sortOrder`     | Integer  | Storefront display order.                    | Optional. Non-negative safe integer (`0..=9007199254740991`). Absent fields are not serialized.                           |
+| `rule`          | Object   | Membership resolution rule (closed `kind`; unknown fields rejected). | Optional. `{ "kind": "listing_ids" }` or `{ "kind": "tags", "tags": string[] }` (1–10 unique trimmed tags, 1–40 chars each). Absent implies `listing_ids`. Absent fields are not serialized. |
+
+**Validation Notes:**
+
+- A path under `marketplace/v1/collections/:collection_id.json` parses to `Resource::Collection(collection_id)` (wasm resource `marketplace/v1/collections`); paths missing `.json` or with an empty ID parse as `Unknown`.
 
 ---
 
@@ -153,23 +186,28 @@ Every record lives under the `pubky.app` app directory of its owner's homeserver
 
 **Rate:** `rateId` (path-safe entity id), `label` (trimmed, 1–100 characters), `estimatedMinDays` and `estimatedMaxDays` (0–365, maximum not below minimum) and a closed `pricing` kind, so a reader never prices a rate it does not understand:
 
-| `pricing`  | Members                                | Charge for a shipping group of `n` units          |
-| ---------- | -------------------------------------- | ------------------------------------------------- |
-| `free`     | none                                   | `0`                                               |
-| `flat`     | `amountMinor`                          | `amountMinor`, once per group                     |
-| `per_item` | `firstMinor`, `additionalMinor`        | `firstMinor + (n - 1) * additionalMinor`          |
+| `pricing`            | Members                                              | Charge for a shipping group of `n` units with post-coupon subtotal `s`              |
+| -------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `free`               | none                                                 | `0`                                                                                 |
+| `flat`               | `amountMinor`                                        | `amountMinor`, once per group                                                       |
+| `per_item`           | `firstMinor`, `additionalMinor`                      | `firstMinor + (n - 1) * additionalMinor`                                            |
+| `flat_free_over`     | `amountMinor`, `freeOverMinor` (positive)            | `0` if `s >= freeOverMinor`, else `amountMinor`                                     |
+| `per_item_free_over` | `firstMinor`, `additionalMinor`, `freeOverMinor` (positive) | `0` if `s >= freeOverMinor`, else `firstMinor + (n - 1) * additionalMinor` |
 
-Amounts are integers in `0..=9007199254740991` minor units. A quote that does not fit a safe integer is refused.
+Charge amounts are integers in `0..=9007199254740991` minor units; `freeOverMinor` is strictly positive in `1..=9007199254740991`. Because `pricing` is closed-world, `0.2.0` readers fail closed on `flat_free_over` and `per_item_free_over` rather than misquoting shipping, while `free`, `flat`, and `per_item` remain unchanged. A quote that does not fit a safe integer is refused.
 
-**Quote function.** `quote_shipping(zones, excludedCountries, destination, rateId, units)` (wasm `quoteShipping`) is the one pricing function; the transaction service and clients use it, and `src/test_fixtures/shipping-quotes-v1.json` holds shared vectors both sides replay.
+**Quote functions.** `quote_shipping_v2(zones, excludedCountries, destination, rateId, units, groupSubtotalMinor)` (wasm `quoteShippingV2`) and `quote_all_shipping_rates_v2` (wasm `quoteAllShippingRatesV2`) are the normative v0.3.0 pricing functions; `src/test_fixtures/shipping-quotes-v2.json` holds shared conformance vectors verified by both Rust and JS test suites. Legacy `quote_shipping` / `quote_all_shipping_rates` remain available for `free`, `flat`, and `per_item` rates (replaying `src/test_fixtures/shipping-quotes-v1.json`) and fail closed with `SHIPPING_SUBTOTAL_REQUIRED` when encountering a `flat_free_over` or `per_item_free_over` rate.
 
 1. `destination` must be an uppercase ISO 3166-1 alpha-2 code, else `INVALID_DESTINATION`.
 2. An excluded destination is not shipped to (`SHIPPING_UNAVAILABLE_TO_COUNTRY`).
 3. The zone is the one that lists the destination in `countries`; otherwise the `restOfWorld` zone; otherwise the destination is not shipped to.
 4. The rate is the zone's rate with `rateId`, else `UNKNOWN_SHIPPING_RATE`.
-5. `units` must be in `1..=1000000` (`INVALID_QUANTITY`); the charge is computed with checked arithmetic and must be a safe integer (`SHIPPING_OVERFLOW`).
+5. `units` must be in `1..=1000000` (`INVALID_QUANTITY`).
+6. For `quote_shipping_v2` / `quote_all_shipping_rates_v2`, `groupSubtotalMinor` must be in `0..=9007199254740991` (`INVALID_SUBTOTAL`). Rate bounds are verified (`INVALID_SHIPPING_RATE`), and the charge is computed with checked arithmetic and must fit a safe integer (`SHIPPING_OVERFLOW`).
 
-A shipping group is the lines of one seller order that share one profile, or one listing's inline zones. `quote_all_shipping_rates` (wasm `quoteAllShippingRates`) quotes every rate of the destination's zone for the buyer's choice.
+**Discount stacking (`FG8 = a`).** `freeOverMinor` is evaluated **per shipping group** on the group's **post-coupon** (after promo code) merchandise subtotal, **before** any Bitcoin-rail discount. Instant Bitcoin-rail discounts (`bitcoin_rail_discount_minor`, wasm `bitcoinRailDiscountMinor`) compute `floor(postCouponMerchandiseMinor * bitcoinDiscountBps / 10_000)` using checked 128-bit integer arithmetic (`bps` in `0..=10_000`), apply strictly to post-coupon merchandise, and NEVER discount shipping.
+
+A shipping group is the lines of one seller order that share one profile, or one listing's inline zones. `quote_all_shipping_rates_v2` (wasm `quoteAllShippingRatesV2`) quotes every rate of the destination's zone for the buyer's choice.
 
 **Validation Notes:**
 

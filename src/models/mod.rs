@@ -1,5 +1,6 @@
 use crate::{traits::Validatable, ParsedUri, Resource};
 
+pub mod collection;
 pub mod drop;
 pub mod drop_edition_attestation;
 pub mod listing;
@@ -16,8 +17,9 @@ pub mod shop;
 pub mod watchlist;
 
 use super::{
-    PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketDrop, PubkyMarketListing,
-    PubkyMarketReview, PubkyMarketReviewResponse, PubkyMarketShippingProfile, PubkyMarketShop,
+    PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketCollection,
+    PubkyMarketDrop, PubkyMarketListing, PubkyMarketReview, PubkyMarketReviewResponse,
+    PubkyMarketShippingProfile, PubkyMarketShop,
 };
 
 /// A unified enum wrapping every public Pubky Market record an indexer reads.
@@ -28,6 +30,7 @@ use super::{
 pub enum PubkyMarketObject {
     Shop(shop::PubkyMarketShop),
     Listing(Box<listing::PubkyMarketListing>),
+    Collection(collection::PubkyMarketCollection),
     Drop(drop::PubkyMarketDrop),
     MarketplaceReview(marketplace_review::PubkyMarketReview),
     ReviewResponse(review_response::PubkyMarketReviewResponse),
@@ -78,6 +81,11 @@ impl PubkyMarketObject {
             Resource::Listing(listing_id) => {
                 let listing = <PubkyMarketListing as Validatable>::try_from(blob, listing_id)?;
                 Ok(PubkyMarketObject::Listing(Box::new(listing)))
+            }
+            Resource::Collection(collection_id) => {
+                let collection =
+                    <PubkyMarketCollection as Validatable>::try_from(blob, collection_id)?;
+                Ok(PubkyMarketObject::Collection(collection))
             }
             Resource::Drop(drop_id) => {
                 let drop = <PubkyMarketDrop as Validatable>::try_from(blob, drop_id)?;

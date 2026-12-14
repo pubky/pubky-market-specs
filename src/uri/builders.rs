@@ -1,9 +1,9 @@
 use crate::{
     constants::PROTOCOL,
     traits::{HasIdPath, HasPath},
-    PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketDrop, PubkyMarketListing,
-    PubkyMarketOrderReceipt, PubkyMarketReview, PubkyMarketReviewResponse,
-    PubkyMarketShippingProfile, PubkyMarketShop, PubkyMarketWatchlist,
+    PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketCollection,
+    PubkyMarketDrop, PubkyMarketListing, PubkyMarketOrderReceipt, PubkyMarketReview,
+    PubkyMarketReviewResponse, PubkyMarketShippingProfile, PubkyMarketShop, PubkyMarketWatchlist,
 };
 
 /// Builds a Shop URI of the form "pubky://<owner_id>/pub/pubky.app/marketplace/v1/shop.json"
@@ -16,6 +16,12 @@ pub fn shop_uri_builder(owner_id: String) -> String {
 pub fn listing_uri_builder(seller_id: String, listing_id: String) -> String {
     let listing_path = PubkyMarketListing::create_path(&listing_id);
     [PROTOCOL, &seller_id, &listing_path].concat()
+}
+
+/// Builds a Collection URI of the form "pubky://<owner_id>/pub/pubky.app/marketplace/v1/collections/<collection_id>.json"
+pub fn collection_uri_builder(owner_id: String, collection_id: String) -> String {
+    let collection_path = PubkyMarketCollection::create_path(&collection_id);
+    [PROTOCOL, &owner_id, &collection_path].concat()
 }
 
 /// Builds a Drop URI of the form "pubky://<owner_id>/pub/pubky.app/marketplace/v1/drops/<drop_id>"

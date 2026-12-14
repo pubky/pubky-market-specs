@@ -43,6 +43,10 @@ mod uri;
 
 pub use common::validate_crockford_id;
 pub use constants::{APP_PATH, MARKETPLACE_PATH, PRIVATE_PATH, PROTOCOL, PUBLIC_PATH, VERSION};
+pub use models::collection::{
+    PubkyMarketCollection, PubkyMarketCollectionRule, MAX_COLLECTION_LISTINGS,
+    MAX_COLLECTION_RULE_TAGS,
+};
 pub use models::drop::{PubkyMarketDrop, PubkyMarketDropFormat, PubkyMarketDropStockDisplay};
 pub use models::drop_edition_attestation::{
     PubkyMarketDropEditionAttestation, PubkyMarketDropEditionAttestationClaims,
@@ -52,10 +56,13 @@ pub use models::listing::{
     PubkyMarketDigitalLock, PubkyMarketFulfillmentMethod, PubkyMarketListing,
     PubkyMarketListingAttributeValue, PubkyMarketListingCondition, PubkyMarketListingMedia,
     PubkyMarketListingMediaKind, PubkyMarketListingPackage, PubkyMarketListingSale,
-    PubkyMarketListingState, PubkyMarketListingVariant, PubkyMarketReturnPolicy,
-    PubkyMarketShippingOption,
+    PubkyMarketListingState, PubkyMarketListingStockDisplay, PubkyMarketListingVariant,
+    PubkyMarketReturnPolicy, PubkyMarketShippingOption, MAX_MAX_QUANTITY_PER_ORDER,
+    MIN_MAX_QUANTITY_PER_ORDER,
 };
-pub use models::marketplace::{PubkyMarketLocation, PubkyMarketMoney, MARKETPLACE_SCHEMA_VERSION};
+pub use models::marketplace::{
+    PubkyMarketLocation, PubkyMarketMoney, MARKETPLACE_SCHEMA_VERSION, MAX_SAFE_INTEGER,
+};
 pub use models::marketplace_attestation::{
     base64url_encode, PubkyMarketPurchaseAttestation, PubkyMarketPurchaseAttestationClaims,
     PURCHASE_ATTESTATION_TYP, PURCHASE_ATTESTATION_VERSION,
@@ -85,12 +92,13 @@ pub use models::order_receipt_attestation::{
 };
 pub use models::review_response::PubkyMarketReviewResponse;
 pub use models::shipping_profile::{
-    legacy_shipping_option, quote_all_shipping_rates, quote_shipping,
-    shipping_zone_for_destination, validate_shipping_zones, PubkyMarketShippingProfile,
+    bitcoin_rail_discount_minor, legacy_shipping_option, quote_all_shipping_rates,
+    quote_all_shipping_rates_v2, quote_shipping, quote_shipping_v2, shipping_zone_for_destination,
+    validate_shipping_zones, PubkyMarketDiscountError, PubkyMarketShippingProfile,
     PubkyMarketShippingProfileSource, PubkyMarketShippingQuote, PubkyMarketShippingQuoteError,
-    PubkyMarketShippingRate, PubkyMarketShippingZone, MAX_SHIPPING_GROUP_UNITS,
+    PubkyMarketShippingRate, PubkyMarketShippingZone, MAX_DISCOUNT_BPS, MAX_SHIPPING_GROUP_UNITS,
 };
-pub use models::shop::PubkyMarketShop;
+pub use models::shop::{PubkyMarketShop, PubkyMarketShopAnnouncement};
 pub use models::watchlist::{
     PubkyMarketWatchlist, PubkyMarketWatchlistItem, PubkyMarketWatchlistTombstone,
     MAX_WATCHLIST_ITEMS, MAX_WATCHLIST_TOMBSTONES,
@@ -99,8 +107,8 @@ pub use models::PubkyMarketObject;
 pub use types::PubkyId;
 #[doc(inline)]
 pub use uri::{
-    attestor_annotation_uri_builder, attestor_profile_uri_builder, drop_uri_builder,
-    is_pubky_scheme, listing_uri_builder, marketplace_review_uri_builder,
+    attestor_annotation_uri_builder, attestor_profile_uri_builder, collection_uri_builder,
+    drop_uri_builder, is_pubky_scheme, listing_uri_builder, marketplace_review_uri_builder,
     order_receipt_uri_builder, review_response_uri_builder, shipping_profile_uri_builder,
     shop_uri_builder, try_parse_pubky_path, watchlist_uri_builder, ParsedUri, PubkyPath, Resource,
 };

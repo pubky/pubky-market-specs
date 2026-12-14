@@ -1,8 +1,8 @@
 use crate::{
     traits::{HasIdPath, HasPath},
-    PubkyId, PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketDrop,
-    PubkyMarketListing, PubkyMarketReview, PubkyMarketReviewResponse, PubkyMarketShippingProfile,
-    PubkyMarketShop, APP_PATH, MARKETPLACE_PATH, PROTOCOL,
+    PubkyId, PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketCollection,
+    PubkyMarketDrop, PubkyMarketListing, PubkyMarketReview, PubkyMarketReviewResponse,
+    PubkyMarketShippingProfile, PubkyMarketShop, APP_PATH, MARKETPLACE_PATH, PROTOCOL,
 };
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
@@ -26,6 +26,7 @@ impl ParsedUri {
         let path = match &self.resource {
             Resource::Shop => PubkyMarketShop::create_path(),
             Resource::Listing(id) => PubkyMarketListing::create_path(id),
+            Resource::Collection(id) => PubkyMarketCollection::create_path(id),
             Resource::Drop(id) => PubkyMarketDrop::create_path(id),
             Resource::MarketplaceReview(id) => PubkyMarketReview::create_path(id),
             Resource::ReviewResponse(id) => PubkyMarketReviewResponse::create_path(id),
@@ -88,6 +89,17 @@ fn resource_from_segments(segments: &[String]) -> Resource {
                 && !id.is_empty() =>
         {
             Resource::AttestorAnnotation(id.clone())
+        }
+        [marketplace, version, res_type, segment]
+            if format!("{marketplace}/{version}/{res_type}/")
+                == PubkyMarketCollection::PATH_SEGMENT =>
+        {
+            match segment.strip_suffix(".json") {
+                Some(collection_id) if !collection_id.is_empty() => {
+                    Resource::Collection(collection_id.to_string())
+                }
+                _ => Resource::Unknown,
+            }
         }
         [marketplace, version, res_type, id, ..]
             if format!("{marketplace}/{version}/") == MARKETPLACE_PATH && !id.is_empty() =>
@@ -154,6 +166,10 @@ mod tests {
                 crate::shipping_profile_uri_builder(USER_ID.into(), "printful".into()),
                 Resource::ShippingProfile("printful".into()),
             ),
+            (
+                crate::collection_uri_builder(USER_ID.into(), "summer".into()),
+                Resource::Collection("summer".into()),
+            ),
         ];
         for (uri, expected) in cases {
             let parsed = parse(uri.clone());
@@ -168,6 +184,10 @@ mod tests {
         for path in [
             "marketplace/v1/drops/",
             "marketplace/v1/listings/",
+            "marketplace/v1/collections/",
+            "marketplace/v1/collections/.json",
+            "marketplace/v1/collections/summer",
+            "marketplace/v1/collections/summer.json/extra",
             "marketplace/v1/orders/xyz",
             "marketplace/v1",
             "marketplace/v2/listings/abc",

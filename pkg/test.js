@@ -2,12 +2,14 @@ import {
   PubkyMarketWatchlist,
   PubkyMarketOrderReceipt,
   PubkyMarketDrop,
+  PubkyMarketCollection,
   PubkyMarketShop,
   PubkyMarketListing,
   PubkyMarketReview,
   PubkyMarketReviewResponse,
   buildShop,
   buildListing,
+  buildCollection,
   buildReview,
   buildReviewResponse,
   buildWatchlist,
@@ -16,6 +18,9 @@ import {
   buildShippingProfile,
   quoteShipping,
   quoteAllShippingRates,
+  quoteShippingV2,
+  quoteAllShippingRatesV2,
+  bitcoinRailDiscountMinor,
   legacyShippingOption,
   PubkyMarketShippingProfile,
   buildMarketUri,
@@ -871,6 +876,102 @@ describe("pubky-market-specs", () => {
         !("transactionService" in json) || json.transactionService == null,
         "Absent transactionService must stay absent"
       );
+      assert.ok(
+        !("announcement" in json) || json.announcement == null,
+        "Absent announcement must stay absent"
+      );
+    });
+
+    it("should accept and reject shop announcements per strict href/text bounds", () => {
+      const okCases = [
+        { text: "  Free US shipping over $50  ", href: "/shipping?tab=domestic", updatedAt: "2026-12-14T12:00:00Z" },
+        { text: "Holiday hours", href: "https://shop.example.com/shipping", updatedAt: "2026-12-14T12:00:00Z" },
+        { text: "Follow us", href: "https://shop.example.com/@handle", updatedAt: "2026-12-14T12:00:00Z" },
+        { text: "New drop Friday", updatedAt: "2026-12-14T12:00:00Z" },
+      ];
+      for (const announcement of okCases) {
+        const built = buildShop(OTTO, { ...shopBody(), announcement }).shop.toJson().announcement;
+        assert.strictEqual(built.text, announcement.text.trim());
+        assert.strictEqual(built.href ?? undefined, announcement.href);
+      }
+      for (const badHref of [
+        "", "//evil.example/phish", "/\\evil.example", "javascript:alert(1)",
+        "data:text/html,<script>", "http://shop.example/sale", "HTTPS://shop.example.com/sale",
+        "https:evil.com", "https:/evil.com", "https:///evil.com", "https:////evil.com",
+        "https://", "https://@evil.com/sale", "https://:@evil.com/sale",
+        "https://user:pass@shop.example/sale", "relative-no-slash", "/sale\u202Ex",
+      ]) {
+        assert.throws(
+          () => buildShop(OTTO, { ...shopBody(), announcement: { text: "Sale", href: badHref, updatedAt: "2026-12-14T12:00:00Z" } }),
+          badHref
+        );
+      }
+      for (const badText of ["   ", "line1\nline2", "a\u2028b", "a\u2029b", "a\u202Eb", "a".repeat(161)]) {
+        assert.throws(() =>
+          buildShop(OTTO, { ...shopBody(), announcement: { text: badText, updatedAt: "2026-12-14T12:00:00Z" } })
+        );
+      }
+    });
+  });
+
+  describe("Listing stock controls (maxQuantityPerOrder & stockDisplay)", () => {
+    it("should round-trip stock controls, drop deferred compareAtPrice, and reject invalid bounds", () => {
+      const body = { ...seed("listing-fixed"), listingId: "", maxQuantityPerOrder: 3, stockDisplay: "bands", compareAtPrice: { amountMinor: 15000, currency: "USD", exponent: 2 } };
+      const json = buildListing(body.ownerPubky, body).listing.toJson();
+      assert.strictEqual(json.maxQuantityPerOrder, 3);
+      assert.strictEqual(json.stockDisplay, "bands");
+      assert.ok(!("compareAtPrice" in json) || json.compareAtPrice == null);
+
+      for (const badLimit of [0, -1, 101, 2.5]) {
+        assert.throws(() => buildListing(body.ownerPubky, { ...seed("listing-fixed"), listingId: "", maxQuantityPerOrder: badLimit }));
+      }
+      assert.throws(() => buildListing(body.ownerPubky, { ...seed("listing-fixed"), listingId: "", stockDisplay: "precise" }));
+    });
+  });
+
+  describe("Marketplace collections (extended commerceCollectionRecordSchema)", () => {
+    const collectionBody = () => ({
+      schemaVersion: 1, recordType: "collection", ownerPubky: OTTO, revision: 1,
+      createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-14T00:00:00Z",
+      collectionId: "summer", name: "  Summer Vault  ", description: "  Warm weather favorites.  ",
+      listingIds: ["boots_01", "jacket_02"],
+      coverMediaUrl: `pubky://${OTTO}/pub/pubky.app/marketplace/v1/media/cover_01`,
+    });
+
+    it("should build collections with optional slug, sortOrder, and rule, and fail closed on invalid input", () => {
+      const legacy = buildCollection(OTTO, collectionBody());
+      assert.strictEqual(legacy.meta.path, "/pub/pubky.app/marketplace/v1/collections/summer.json");
+      assert.strictEqual(legacy.meta.url, buildMarketUri(OTTO, "collection", "summer"));
+      const legacyJson = legacy.collection.toJson();
+      assert.strictEqual(legacyJson.name, "Summer Vault");
+      for (const key of ["slug", "sortOrder", "rule"]) {
+        assert.ok(!(key in legacyJson) || legacyJson[key] == null);
+      }
+
+      const tagged = buildCollection(OTTO, {
+        ...collectionBody(), listingIds: [], slug: "summer-vault", sortOrder: 2,
+        rule: { kind: "tags", tags: ["  vintage  ", "outerwear"] },
+      });
+      const taggedJson = withoutNulls(tagged.collection.toJson());
+      assert.deepStrictEqual(taggedJson.rule, { kind: "tags", tags: ["vintage", "outerwear"] });
+      assert.deepStrictEqual(withoutNulls(PubkyMarketCollection.fromJson(taggedJson).toJson()), taggedJson);
+
+      const manual = buildCollection(OTTO, { ...collectionBody(), rule: { kind: "listing_ids" } });
+      assert.deepStrictEqual(withoutNulls(manual.collection.toJson().rule), { kind: "listing_ids" });
+
+      for (const badSlug of ["", "Summer", "a_b", "-a", "a-", "a--b"]) {
+        assert.throws(() => buildCollection(OTTO, { ...collectionBody(), slug: badSlug }), badSlug);
+      }
+      for (const badPatch of [
+        { sortOrder: -1 },
+        { listingIds: ["a", "a"] },
+        { rule: { kind: "tags", tags: [] } },
+        { rule: { kind: "tags", tags: ["dup", "dup"] } },
+        { rule: { kind: "listing_ids", tags: ["extra"] } },
+        { rule: { kind: "unknown_rule" } },
+      ]) {
+        assert.throws(() => buildCollection(OTTO, { ...collectionBody(), ...badPatch }));
+      }
     });
   });
 
@@ -990,12 +1091,118 @@ describe("pubky-market-specs", () => {
     });
   });
 
+  describe("Shipping thresholds v2, FG8=a pricing, and fail-closed v1 enforcement", () => {
+    const shippingV2 = readJson("../src/test_fixtures/shipping-quotes-v2.json");
+
+    it("should validate threshold profiles and reject invalid freeOverMinor bounds", () => {
+      const base = {
+        schemaVersion: 1,
+        recordType: "shipping_profile",
+        ownerPubky: OTTO,
+        revision: 1,
+        createdAt: "2026-12-14T10:00:00Z",
+        updatedAt: "2026-12-14T10:00:00Z",
+        profileId: "thresholds",
+        name: "Thresholds",
+        currency: shippingV2.currency,
+        exponent: shippingV2.exponent,
+        origins: ["US"],
+        excludedCountries: shippingV2.zoneSets.main.excludedCountries,
+        zones: shippingV2.zoneSets.main.zones,
+      };
+      const { shipping_profile } = buildShippingProfile(OTTO, base);
+      assert.strictEqual(shipping_profile.toJson().zones[0].rates[0].pricing, "flat_free_over");
+      assert.strictEqual(shipping_profile.toJson().zones[0].rates[1].pricing, "per_item_free_over");
+
+      for (const badThreshold of [0, -1, BigInt(Number.MAX_SAFE_INTEGER) + 1n]) {
+        const bad = structuredClone(base);
+        bad.zones[0].rates[0].freeOverMinor = badThreshold;
+        assert.throws(() => buildShippingProfile(OTTO, bad), /freeOverMinor/);
+      }
+      for (const badJsNum of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        const bad = structuredClone(base);
+        bad.zones[0].rates[0].freeOverMinor = badJsNum;
+        assert.throws(() => buildShippingProfile(OTTO, bad));
+      }
+      for (const badAmount of [-1, BigInt(Number.MAX_SAFE_INTEGER) + 1n]) {
+        const bad = structuredClone(base);
+        bad.zones[0].rates[0].amountMinor = badAmount;
+        assert.throws(() => buildShippingProfile(OTTO, bad), /shipping rate amounts/);
+      }
+    });
+
+    it("should match every shipping-quotes-v2 quote, allRates, v1FailClosed, legacy, and FG8=a vector", () => {
+      const checkResult = (fn, expected, label) => {
+        if (expected.error) assert.throws(fn, (error) => error === expected.error, label);
+        else assert.deepStrictEqual(withoutNulls(fn()), expected, label);
+      };
+      for (const v of shippingV2.quotes) {
+        const { zones, excludedCountries } = shippingV2.zoneSets[v.zones];
+        checkResult(() => quoteShippingV2(zones, excludedCountries, v.destination, v.rateId, v.units, v.groupSubtotalMinor), v.expected, JSON.stringify(v));
+      }
+      for (const v of shippingV2.allRates) {
+        const { zones, excludedCountries } = shippingV2.zoneSets[v.zones];
+        checkResult(() => quoteAllShippingRatesV2(zones, excludedCountries, v.destination, v.units, v.groupSubtotalMinor), v.expected.error ? v.expected : v.expected.quotes, JSON.stringify(v));
+      }
+      for (const v of shippingV2.v1FailClosed.quotes) {
+        const { zones, excludedCountries } = shippingV2.zoneSets[v.zones];
+        checkResult(() => quoteShipping(zones, excludedCountries, v.destination, v.rateId, v.units), v.expected, JSON.stringify(v));
+      }
+      for (const v of shippingV2.v1FailClosed.allRates) {
+        const { zones, excludedCountries } = shippingV2.zoneSets[v.zones];
+        assert.throws(() => quoteAllShippingRates(zones, excludedCountries, v.destination, v.units), (e) => e === v.expected.error, JSON.stringify(v));
+      }
+      for (const v of shippingV2.legacy) {
+        const option = legacyShippingOption(shippingV2.zoneSets[v.zones].zones, shippingV2.currency, shippingV2.exponent, "legacy", "Shipping");
+        assert.deepStrictEqual(withoutNulls(option), v.expected);
+      }
+      for (const v of shippingV2.bitcoinRailDiscount) {
+        const run = () => bitcoinRailDiscountMinor(v.postCouponMerchandiseMinor, v.bitcoinDiscountBps);
+        if (v.expected.error) assert.throws(run, (e) => e === v.expected.error, JSON.stringify(v));
+        else assert.strictEqual(run(), v.expected.discountMinor, JSON.stringify(v));
+      }
+      for (const s of shippingV2.fg8Stacking) {
+        let totalPost = 0;
+        const groupShipping = s.groups.map((g) => {
+          const post = g.preCouponSubtotalMinor - g.promoDiscountMinor;
+          totalPost += post;
+          const { zones, excludedCountries } = shippingV2.zoneSets[g.zones];
+          return quoteShippingV2(zones, excludedCountries, g.destination, g.rateId, g.units, post).amountMinor;
+        });
+        const totalShipping = groupShipping.reduce((a, b) => a + b, 0);
+        const railDiscount = bitcoinRailDiscountMinor(totalPost, s.bitcoinDiscountBps);
+        assert.deepStrictEqual(
+          { postCouponMerchandiseMinor: totalPost, groupShippingMinor: groupShipping, totalShippingMinor: totalShipping, railDiscountMinor: railDiscount, settledTotalMinor: totalPost - railDiscount + totalShipping },
+          s.expected,
+          s.name
+        );
+      }
+    });
+
+    it("should refuse non-safe-integer and non-number JS coercion inputs with Rust-identical precedence", () => {
+      const { zones, excludedCountries } = shippingV2.zoneSets.main;
+      assert.throws(() => quoteShipping(zones, excludedCountries, "us", "flat_only", 1.5), (e) => e === "INVALID_DESTINATION");
+      const expectCode = (fn, code) => assert.throws(fn, (e) => e === code);
+      for (const bad of [1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60, null, undefined, "", "1", "5000", false, true, {}, 5000n]) {
+        expectCode(() => quoteShipping(zones, excludedCountries, "US", "flat_only", bad), "INVALID_QUANTITY");
+        expectCode(() => quoteAllShippingRates(zones, excludedCountries, "US", bad), "INVALID_QUANTITY");
+        expectCode(() => quoteShippingV2(zones, excludedCountries, "US", "std_free", bad, 5000), "INVALID_QUANTITY");
+        expectCode(() => quoteAllShippingRatesV2(zones, excludedCountries, "US", bad, 5000), "INVALID_QUANTITY");
+        expectCode(() => quoteShippingV2(zones, excludedCountries, "US", "std_free", 1, bad), "INVALID_SUBTOTAL");
+        expectCode(() => quoteAllShippingRatesV2(zones, excludedCountries, "US", 1, bad), "INVALID_SUBTOTAL");
+        expectCode(() => bitcoinRailDiscountMinor(bad, 500), "INVALID_SUBTOTAL");
+        expectCode(() => bitcoinRailDiscountMinor(5000, bad), "INVALID_DISCOUNT_BPS");
+      }
+    });
+  });
+
   describe("buildMarketUri", () => {
     const ID = "0032SSN7Q4EVG";
     const base = `pubky://${OTTO}/pub/pubky.app/marketplace/v1`;
     const cases = [
       ["shop", undefined, `${base}/shop.json`],
       ["listing", ID, `${base}/listings/${ID}`],
+      ["collection", "summer", `${base}/collections/summer.json`],
       ["drop", "spring-drop-01", `${base}/drops/spring-drop-01`],
       ["review", ID, `${base}/reviews/${ID}`],
       ["review_response", ID, `${base}/review_responses/${ID}`],
@@ -1029,6 +1236,7 @@ describe("pubky-market-specs", () => {
       const cases = [
         [buildMarketUri(OTTO, "shop"), "marketplace/v1/shop.json", undefined],
         [buildMarketUri(OTTO, "listing", ID), "marketplace/v1/listings", ID],
+        [buildMarketUri(OTTO, "collection", "summer"), "marketplace/v1/collections", "summer"],
         [buildMarketUri(OTTO, "drop", "d-1"), "marketplace/v1/drops", "d-1"],
         [buildMarketUri(OTTO, "review", ID), "marketplace/v1/reviews", ID],
         [buildMarketUri(OTTO, "review_response", ID), "marketplace/v1/review_responses", ID],

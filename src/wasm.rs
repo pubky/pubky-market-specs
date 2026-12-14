@@ -83,6 +83,7 @@ result_struct!(
 result_struct!(WatchlistResult, watchlist, PubkyMarketWatchlist);
 result_struct!(OrderReceiptResult, order_receipt, PubkyMarketOrderReceipt);
 result_struct!(DropResult, drop, PubkyMarketDrop);
+result_struct!(CollectionResult, collection, PubkyMarketCollection);
 result_struct!(
     ShippingProfileResult,
     shipping_profile,
@@ -220,6 +221,26 @@ pub fn build_drop(owner_pubky: &str, drop: JsValue) -> Result<DropResult, String
     Ok(DropResult { drop, meta })
 }
 
+/// Builds a collection record. The path ID equals the record's `collectionId`
+/// (a marketplace entity id chosen by the seller), written at
+/// `/pub/pubky.app/marketplace/v1/collections/<collectionId>.json`.
+#[wasm_bindgen(js_name = buildCollection)]
+pub fn build_collection(
+    owner_pubky: &str,
+    collection: JsValue,
+) -> Result<CollectionResult, String> {
+    let owner = owner(owner_pubky)?;
+    let collection: PubkyMarketCollection = from_value(collection).map_err(|e| e.to_string())?;
+    let collection = collection.sanitize();
+
+    let collection_id = collection.collection_id.clone();
+    collection.validate(Some(&collection_id))?;
+
+    let path = PubkyMarketCollection::create_path(&collection_id);
+    let meta = Meta::from_object(Some(&collection_id), &owner, path);
+    Ok(CollectionResult { collection, meta })
+}
+
 /// Builds a shipping profile record. The path ID equals the record's
 /// `profileId` (a marketplace entity id chosen by the seller).
 #[wasm_bindgen(js_name = buildShippingProfile)]
@@ -261,22 +282,22 @@ fn countries_from(countries: JsValue) -> Result<Vec<String>, String> {
 /// (`zoneId`, `rateId`, `label`, `amountMinor`, `estimatedMinDays`,
 /// `estimatedMaxDays`) or throws the stable error code
 /// (`SHIPPING_UNAVAILABLE_TO_COUNTRY`, `UNKNOWN_SHIPPING_RATE`,
-/// `INVALID_DESTINATION`, `INVALID_QUANTITY`, `SHIPPING_OVERFLOW`).
+/// `INVALID_DESTINATION`, `INVALID_QUANTITY`, `SHIPPING_SUBTOTAL_REQUIRED`,
+/// `INVALID_SHIPPING_RATE`, `SHIPPING_OVERFLOW`).
 #[wasm_bindgen(js_name = quoteShipping)]
 pub fn quote_shipping_js(
     zones: JsValue,
     excluded_countries: JsValue,
     destination: &str,
     rate_id: &str,
-    units: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] units: JsValue,
 ) -> Result<JsValue, String> {
-    let units = units_from(units)?;
     let quote = quote_shipping(
         &zones_from(zones)?,
         &countries_from(excluded_countries)?,
         destination,
         rate_id,
-        units,
+        js_safe_i64(&units),
     )
     .map_err(|e| e.code().to_string())?;
     to_value(&quote).map_err(|e| e.to_string())
@@ -289,17 +310,86 @@ pub fn quote_all_shipping_rates_js(
     zones: JsValue,
     excluded_countries: JsValue,
     destination: &str,
-    units: f64,
+    #[wasm_bindgen(unchecked_param_type = "number")] units: JsValue,
 ) -> Result<JsValue, String> {
-    let units = units_from(units)?;
     let quotes = quote_all_shipping_rates(
         &zones_from(zones)?,
         &countries_from(excluded_countries)?,
         destination,
-        units,
+        js_safe_i64(&units),
     )
     .map_err(|e| e.code().to_string())?;
     to_value(&quotes).map_err(|e| e.to_string())
+}
+
+/// Quotes one shipping group of `units` units to `destination` (an uppercase
+/// ISO 3166-1 alpha-2 code) under the rate `rateId` of the zone that serves
+/// it, evaluating `freeOverMinor` thresholds per shipping group on
+/// `groupSubtotalMinor` (`FG8 = a`: post-coupon merchandise subtotal, before
+/// any Bitcoin-rail discount). Throws the stable error code
+/// (`SHIPPING_UNAVAILABLE_TO_COUNTRY`, `UNKNOWN_SHIPPING_RATE`,
+/// `INVALID_DESTINATION`, `INVALID_QUANTITY`, `INVALID_SUBTOTAL`,
+/// `INVALID_SHIPPING_RATE`, `SHIPPING_OVERFLOW`).
+#[wasm_bindgen(js_name = quoteShippingV2)]
+pub fn quote_shipping_v2_js(
+    zones: JsValue,
+    excluded_countries: JsValue,
+    destination: &str,
+    rate_id: &str,
+    #[wasm_bindgen(unchecked_param_type = "number")] units: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] group_subtotal_minor: JsValue,
+) -> Result<JsValue, String> {
+    let quote = quote_shipping_v2(
+        &zones_from(zones)?,
+        &countries_from(excluded_countries)?,
+        destination,
+        rate_id,
+        js_safe_i64(&units),
+        js_safe_i64(&group_subtotal_minor),
+    )
+    .map_err(|e| e.code().to_string())?;
+    to_value(&quote).map_err(|e| e.to_string())
+}
+
+/// Quotes every rate of the zone that serves `destination`, in the zone's
+/// order, evaluating `freeOverMinor` thresholds per shipping group on
+/// `groupSubtotalMinor` (`FG8 = a`: post-coupon merchandise subtotal, before
+/// any Bitcoin-rail discount). Throws the same codes as `quoteShippingV2`.
+#[wasm_bindgen(js_name = quoteAllShippingRatesV2)]
+pub fn quote_all_shipping_rates_v2_js(
+    zones: JsValue,
+    excluded_countries: JsValue,
+    destination: &str,
+    #[wasm_bindgen(unchecked_param_type = "number")] units: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] group_subtotal_minor: JsValue,
+) -> Result<JsValue, String> {
+    let quotes = quote_all_shipping_rates_v2(
+        &zones_from(zones)?,
+        &countries_from(excluded_countries)?,
+        destination,
+        js_safe_i64(&units),
+        js_safe_i64(&group_subtotal_minor),
+    )
+    .map_err(|e| e.code().to_string())?;
+    to_value(&quotes).map_err(|e| e.to_string())
+}
+
+/// Computes the instant Bitcoin-rail discount (`FG8 = a`):
+/// `floor(postCouponMerchandiseMinor * bitcoinDiscountBps / 10_000)` using
+/// exact 128-bit integer arithmetic. Applies strictly to post-coupon
+/// merchandise and never to shipping. Throws `INVALID_SUBTOTAL` or
+/// `INVALID_DISCOUNT_BPS` on out-of-range or non-number inputs.
+#[wasm_bindgen(js_name = bitcoinRailDiscountMinor)]
+pub fn bitcoin_rail_discount_minor_js(
+    #[wasm_bindgen(unchecked_param_type = "number")] post_coupon_merchandise_minor: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] bitcoin_discount_bps: JsValue,
+) -> Result<f64, String> {
+    let discount = bitcoin_rail_discount_minor(
+        js_safe_i64(&post_coupon_merchandise_minor),
+        js_safe_i64(&bitcoin_discount_bps),
+    )
+    .map_err(|e| e.code().to_string())?;
+    Ok(discount as f64)
 }
 
 /// The single `shippingOptions` entry written beside zones so readers that
@@ -326,16 +416,24 @@ pub fn legacy_shipping_option_js(
     to_value(&option).map_err(|e| e.to_string())
 }
 
-/// A JS number that must be a safe integer, or `INVALID_QUANTITY`.
-fn units_from(value: f64) -> Result<i64, String> {
-    if value.fract() != 0.0
-        || !(-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&value)
-    {
-        return Err(PubkyMarketShippingQuoteError::InvalidQuantity
-            .code()
-            .to_string());
+/// Converts a JS value to a safe `i64` only when it is an actual JS `number`
+/// (rejecting `null`, `undefined`, strings, booleans, objects, and BigInts
+/// rather than coercing via `ToNumber`). Non-numbers and non-finite /
+/// fractional / out-of-safe-range numbers map to `i64::MIN` so native
+/// validation rejects them at the exact step (`InvalidQuantity` /
+/// `InvalidSubtotal` / `InvalidDiscountBps`) with identical error precedence
+/// across Rust and JS.
+fn js_safe_i64(value: &JsValue) -> i64 {
+    match value.as_f64() {
+        Some(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n) =>
+        {
+            n as i64
+        }
+        _ => i64::MIN,
     }
-    Ok(value as i64)
 }
 
 /// Builds the `pubky://` URI of a Market record exactly as the per-kind
@@ -343,12 +441,12 @@ fn units_from(value: f64) -> Result<i64, String> {
 /// without validation, an empty id builds the collection path, and a missing
 /// id is an error.
 ///
-/// `kind` is one of `shop`, `listing`, `drop`, `review`, `review_response`,
-/// `watchlist`, `order_receipt`, `shipping_profile`, `attestor_profile`,
-/// `attestor_annotation`.
+/// `kind` is one of `shop`, `listing`, `collection`, `drop`, `review`,
+/// `review_response`, `watchlist`, `order_receipt`, `shipping_profile`,
+/// `attestor_profile`, `attestor_annotation`.
 /// Singletons (`shop`, `watchlist`, `attestor_profile`) ignore `id`; every
-/// other kind takes the listing, drop, review, receipt or shipping profile id, or the
-/// annotation's order reference.
+/// other kind takes the listing, collection, drop, review, receipt or
+/// shipping profile id, or the annotation's order reference.
 #[wasm_bindgen(js_name = buildMarketUri)]
 pub fn build_market_uri(
     owner_pubky: String,
@@ -364,6 +462,7 @@ pub fn build_market_uri(
         "watchlist" => Ok(watchlist_uri_builder(owner_pubky.clone())),
         "attestor_profile" => Ok(attestor_profile_uri_builder(owner_pubky.clone())),
         "listing" => with_id(listing_uri_builder),
+        "collection" => with_id(collection_uri_builder),
         "drop" => with_id(drop_uri_builder),
         "review" => with_id(marketplace_review_uri_builder),
         "review_response" => with_id(review_response_uri_builder),
