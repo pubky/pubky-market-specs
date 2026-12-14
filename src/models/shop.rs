@@ -1,6 +1,6 @@
 use crate::{
     models::marketplace::{
-        parse_rfc3339_millis, validate_base_record, validate_marketplace_uri, PubkyMarketLocation,
+        parse_rfc3339_instant, validate_base_record, validate_marketplace_uri, PubkyMarketLocation,
         MARKETPLACE_SCHEMA_VERSION,
     },
     models::shipping_profile::validate_country_list,
@@ -79,7 +79,7 @@ impl PubkyMarketShopAnnouncement {
         if let Some(href) = &self.href {
             validate_announcement_href(href)?;
         }
-        parse_rfc3339_millis(&self.updated_at)
+        parse_rfc3339_instant(&self.updated_at)
             .map_err(|e| format!("Validation Error: announcement updatedAt {e}"))?;
         Ok(())
     }

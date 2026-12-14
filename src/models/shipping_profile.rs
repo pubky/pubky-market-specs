@@ -1,7 +1,7 @@
 use crate::{
     models::listing::PubkyMarketShippingOption,
     models::marketplace::{
-        parse_rfc3339_millis, validate_base_record, validate_entity_id, PubkyMarketMoney,
+        parse_rfc3339_instant, validate_base_record, validate_entity_id, PubkyMarketMoney,
         MAX_SAFE_INTEGER,
     },
     traits::{HasIdPath, Validatable},
@@ -411,7 +411,7 @@ impl PubkyMarketShippingProfileSource {
                 "Validation Error: source.externalId must be 1-{MAX_SOURCE_EXTERNAL_ID_LENGTH} characters, without control characters or surrounding whitespace"
             ));
         }
-        parse_rfc3339_millis(&self.synced_at)
+        parse_rfc3339_instant(&self.synced_at)
             .map_err(|e| format!("Validation Error: source.syncedAt {e}"))?;
         Ok(())
     }

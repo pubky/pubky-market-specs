@@ -42,8 +42,10 @@ pub enum PubkyMarketObject {
 impl PubkyMarketObject {
     /// Given a URI and a blob (raw data from the homeserver),
     /// this function returns the fully formed PubkyMarketObject.
-    /// Attestor records are verified against the URI's owner here. A review
-    /// whose `subjectPubky` names the path owner's key is refused, in any spelling.
+    /// Attestor records are verified against the URI's owner here. A collection
+    /// whose `ownerPubky` does not name the path owner's key is refused, and a
+    /// review whose `subjectPubky` names the path owner's key is refused, in
+    /// any spelling.
     pub fn from_uri<S: AsRef<str>>(uri: S, blob: &[u8]) -> Result<Self, String> {
         let uri = uri.as_ref();
         let parsed_uri = ParsedUri::try_from(uri)?;
@@ -54,6 +56,17 @@ impl PubkyMarketObject {
             Resource::AttestorAnnotation(_) => Ok(PubkyMarketObject::AttestorAnnotation(
                 PubkyMarketAttestorAnnotation::from_verified_json(uri, blob)?,
             )),
+            Resource::Collection(collection_id) => {
+                let collection =
+                    <PubkyMarketCollection as Validatable>::try_from(blob, &collection_id)?;
+                if !marketplace::same_pubky(&parsed_uri.user_id, &collection.owner_pubky) {
+                    return Err(
+                        "Validation Error: ownerPubky must match the collection path's owner"
+                            .into(),
+                    );
+                }
+                Ok(PubkyMarketObject::Collection(collection))
+            }
             Resource::MarketplaceReview(review_id) => {
                 let review = <PubkyMarketReview as Validatable>::try_from(blob, &review_id)?;
                 if marketplace::same_pubky(&parsed_uri.user_id, &review.subject_pubky) {
@@ -70,8 +83,8 @@ impl PubkyMarketObject {
 
     /// Given a Resource and a blob (raw data from the homeserver),
     /// this function returns the fully formed PubkyMarketObject.
-    /// A review here is checked against its `ownerPubky` field only; the check
-    /// of `subjectPubky` against the path's owner needs the URI, in `from_uri`.
+    /// Checks against the path's owner (a collection's `ownerPubky` and a
+    /// review's `subjectPubky`) need the URI, in `from_uri`.
     pub fn from_resource(resource: &Resource, blob: &[u8]) -> Result<Self, String> {
         match resource {
             Resource::Shop => {
@@ -446,6 +459,45 @@ mod tests {
             let imported = import_review(REVIEWER, REVIEWER, REVIEWER_NEIGHBOUR, SELLER, role);
             assert!(imported.is_ok(), "{}: {imported:?}", role.as_str());
         }
+    }
+
+    #[test]
+    fn test_import_collection_checks_path_owner() {
+        let collection_for = |owner_pubky: &str| {
+            let collection = crate::PubkyMarketCollection::new(
+                owner_pubky.to_string(),
+                1,
+                "2026-01-01T00:00:00Z".to_string(),
+                "2026-01-01T00:00:00Z".to_string(),
+                "summer".to_string(),
+                "Summer Vault".to_string(),
+                "Warm weather favorites.".to_string(),
+                vec![],
+                None,
+            );
+            serde_json::to_vec(&collection).unwrap()
+        };
+
+        // Seller A URI + Seller B ownerPubky must be rejected.
+        let uri_a = crate::collection_uri_builder(REVIEWER.into(), "summer".into());
+        let err = PubkyMarketObject::from_uri(&uri_a, &collection_for(SELLER)).unwrap_err();
+        assert!(
+            err.contains("ownerPubky must match the collection path's owner"),
+            "{err}"
+        );
+
+        // One-bit neighbour is a distinct key and must be rejected.
+        let err =
+            PubkyMarketObject::from_uri(&uri_a, &collection_for(REVIEWER_NEIGHBOUR)).unwrap_err();
+        assert!(
+            err.contains("ownerPubky must match the collection path's owner"),
+            "{err}"
+        );
+
+        // Alias spelling of the same key (unused trailing bits) matches via same_pubky.
+        assert!(PubkyMarketObject::from_uri(&uri_a, &collection_for(REVIEWER_ALIAS)).is_ok());
+        let uri_alias = crate::collection_uri_builder(REVIEWER_ALIAS.into(), "summer".into());
+        assert!(PubkyMarketObject::from_uri(&uri_alias, &collection_for(REVIEWER)).is_ok());
     }
 
     #[test]

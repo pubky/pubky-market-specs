@@ -1,6 +1,6 @@
 use crate::{
     models::marketplace::{
-        marketplace_media_prefix, parse_rfc3339_millis, validate_base_record, validate_entity_id,
+        marketplace_media_prefix, parse_rfc3339_instant, validate_base_record, validate_entity_id,
         validate_hex_hash, validate_locks_uri, validate_marketplace_uri, PubkyMarketLocation,
         PubkyMarketMoney, MARKETPLACE_SCHEMA_VERSION, MAX_SAFE_INTEGER,
     },
@@ -379,9 +379,9 @@ impl PubkyMarketListingSale {
             } => {
                 starting_price.validate_positive("sale startingPrice")?;
                 minimum_increment.validate_positive("sale minimumIncrement")?;
-                let starts = parse_rfc3339_millis(starts_at)
+                let starts = parse_rfc3339_instant(starts_at)
                     .map_err(|e| format!("Validation Error: sale startsAt {e}"))?;
-                let ends = parse_rfc3339_millis(ends_at)
+                let ends = parse_rfc3339_instant(ends_at)
                     .map_err(|e| format!("Validation Error: sale endsAt {e}"))?;
                 if ends <= starts {
                     return Err("Validation Error: auction end must follow its start".into());

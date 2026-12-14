@@ -38,7 +38,7 @@
 //! receipt always yields the same compact JWS, byte for byte.
 
 use crate::{
-    models::marketplace::{parse_rfc3339_millis, validate_pubky, validate_uuid, PubkyMarketMoney},
+    models::marketplace::{parse_rfc3339_instant, validate_pubky, validate_uuid, PubkyMarketMoney},
     models::marketplace_attestation::{attestation_error, base64url_decode, zbase32_decode_pubky},
     models::order_receipt::PubkyMarketOrderReceipt,
     traits::Validatable,
@@ -376,14 +376,14 @@ fn validate_claims(claims: &PubkyMarketOrderReceiptAttestationClaims) -> Result<
     // paid_at is the exact UTC instant of payment confirmation / receipt
     // creation. UTC (`Z`) is required — one canonical serialization per
     // instant is what keeps issuance deterministic.
-    let paid_at_millis = parse_rfc3339_millis(&claims.paid_at)
+    let paid_at = parse_rfc3339_instant(&claims.paid_at)
         .ok()
         .filter(|_| claims.paid_at.ends_with('Z'))
         .ok_or("Attestation Error: paid_at must be an ISO-8601 UTC datetime (Z offset)")?;
 
     // iat is the epoch seconds of the same instant, never the signing wall
     // clock: issuance is deterministic per receipt.
-    if claims.iat != paid_at_millis.div_euclid(1_000) {
+    if claims.iat != paid_at.epoch_seconds {
         return Err(
             "Attestation Error: iat must be the epoch seconds of the paid_at instant".into(),
         );
@@ -414,11 +414,11 @@ fn validate_v2_claims(claims: &PubkyMarketOrderReceiptAttestationV2Claims) -> Re
         .validate_positive(name)
         .map_err(attestation_error)?;
     }
-    let paid_at_millis = parse_rfc3339_millis(&claims.paid_at)
+    let paid_at = parse_rfc3339_instant(&claims.paid_at)
         .ok()
         .filter(|_| claims.paid_at.ends_with('Z'))
         .ok_or("Attestation Error: paid_at must be an ISO-8601 UTC datetime (Z offset)")?;
-    if claims.iat != paid_at_millis.div_euclid(1_000) {
+    if claims.iat != paid_at.epoch_seconds {
         return Err(
             "Attestation Error: iat must be the epoch seconds of the paid_at instant".into(),
         );

@@ -523,8 +523,31 @@ mod tests {
                 .validate(Some(COLLECTION_ID))
                 .is_err());
         }
-        let mut bad_cover = valid_collection();
-        bad_cover.cover_media_url = Some("https://example.com/cover.png".into());
-        assert!(bad_cover.validate(Some(COLLECTION_ID)).is_err());
+        for bad_cover_url in [
+            "https://example.com/cover.png".to_string(),
+            format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/../../files/item"),
+            format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/../../../files/item"),
+            format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/./media/cover_01"),
+            format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/../cover_01"),
+            format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media//cover_01"),
+            format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/"),
+        ] {
+            let mut bad_cover = valid_collection();
+            bad_cover.cover_media_url = Some(bad_cover_url.clone());
+            assert!(
+                bad_cover.validate(Some(COLLECTION_ID)).is_err(),
+                "coverMediaUrl {bad_cover_url} must be rejected"
+            );
+        }
+
+        let mut bad_timestamps = valid_collection();
+        bad_timestamps.created_at = "2026-01-01T00:00:00.0009Z".into();
+        bad_timestamps.updated_at = "2026-01-01T00:00:00.0001Z".into();
+        assert!(bad_timestamps.validate(Some(COLLECTION_ID)).is_err());
+
+        let mut ok_timestamps = valid_collection();
+        ok_timestamps.created_at = "2026-01-01T00:00:00.0001Z".into();
+        ok_timestamps.updated_at = "2026-01-01T00:00:00.0009Z".into();
+        assert!(ok_timestamps.validate(Some(COLLECTION_ID)).is_ok());
     }
 }

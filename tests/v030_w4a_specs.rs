@@ -186,6 +186,146 @@ fn collection_round_trips_through_uri_parser_and_object_dispatch() {
 }
 
 #[test]
+fn collection_rejects_cover_traversal_owner_mismatch_and_sub_millisecond_regression() {
+    const SELLER_B: &str = "pxnu33x7jtpx9ar1ytsi4yxbp6a5o36gwhffs8zoxmbuptici1jy";
+    // Same decoded 32-byte key as OWNER (unused trailing bits differ).
+    const OWNER_ALIAS: &str = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdt";
+    // Distinct 32-byte key one data bit away from OWNER.
+    const OWNER_NEIGHBOUR: &str = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdy";
+
+    let uri_a = collection_uri_builder(OWNER.into(), "vault".into());
+
+    // 1. Cover URI path traversal escaping /pub/pubky.app/marketplace/v1/
+    for bad_cover in [
+        format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/../../files/item"),
+        format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/../../../files/item"),
+        format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/./media/cover"),
+        format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/../shop.json"),
+        format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media//cover"),
+        format!("pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/"),
+    ] {
+        let traversed = PubkyMarketCollection::new(
+            OWNER.into(),
+            1,
+            "2026-01-01T00:00:00Z".into(),
+            "2026-01-01T00:00:00Z".into(),
+            "vault".into(),
+            "The Vault".into(),
+            "Curated archive pieces.".into(),
+            vec![],
+            Some(bad_cover.clone()),
+        );
+        let blob = serde_json::to_vec(&traversed).unwrap();
+        assert!(
+            PubkyMarketObject::from_uri(&uri_a, &blob).is_err(),
+            "expected traversal cover URI to fail: {bad_cover}"
+        );
+    }
+
+    // Shop avatar/banner, listing media/digitalLock, and drop media also reject path traversal.
+    let mut shop_json: Value =
+        serde_json::from_str(include_str!("../test-vectors/seeds/shop.json")).unwrap();
+    shop_json["avatarUrl"] = json!(format!(
+        "pubky://{OWNER}/pub/pubky.app/marketplace/v1/../../files/item"
+    ));
+    assert!(PubkyMarketObject::from_uri(
+        shop_uri_builder(OWNER.into()),
+        &serde_json::to_vec(&shop_json).unwrap()
+    )
+    .is_err());
+
+    let mut listing_json: Value = serde_json::from_str(include_str!(
+        "../test-vectors/seeds/listing-digital-lock.json"
+    ))
+    .unwrap();
+    let listing_id = listing_json["listingId"].as_str().unwrap().to_string();
+    let mut bad_media_listing = listing_json.clone();
+    bad_media_listing["media"][0]["url"] = json!(format!(
+        "pubky://{OWNER}/pub/pubky.app/marketplace/v1/media/../../../files/item"
+    ));
+    assert!(PubkyMarketObject::from_uri(
+        listing_uri_builder(OWNER.into(), listing_id.clone()),
+        &serde_json::to_vec(&bad_media_listing).unwrap()
+    )
+    .is_err());
+    listing_json["digitalLock"]["policyUri"] = json!(format!(
+        "pubky://{OWNER}/pub/locks.app/../../pubky.app/files/item.json"
+    ));
+    assert!(PubkyMarketObject::from_uri(
+        listing_uri_builder(OWNER.into(), listing_id),
+        &serde_json::to_vec(&listing_json).unwrap()
+    )
+    .is_err());
+
+    // 2. Collection URI owner must match collection.ownerPubky via same_pubky.
+    let seller_b_collection = PubkyMarketCollection::new(
+        SELLER_B.into(),
+        1,
+        "2026-01-01T00:00:00Z".into(),
+        "2026-01-01T00:00:00Z".into(),
+        "vault".into(),
+        "The Vault".into(),
+        "Curated archive pieces.".into(),
+        vec![],
+        None,
+    );
+    let err =
+        PubkyMarketObject::from_uri(&uri_a, &serde_json::to_vec(&seller_b_collection).unwrap())
+            .unwrap_err();
+    assert!(
+        err.contains("ownerPubky must match the collection path's owner"),
+        "{err}"
+    );
+
+    let mut neighbour_collection = seller_b_collection.clone();
+    neighbour_collection.owner_pubky = OWNER_NEIGHBOUR.into();
+    assert!(PubkyMarketObject::from_uri(
+        &uri_a,
+        &serde_json::to_vec(&neighbour_collection).unwrap()
+    )
+    .is_err());
+
+    let mut alias_collection = seller_b_collection.clone();
+    alias_collection.owner_pubky = OWNER_ALIAS.into();
+    assert!(
+        PubkyMarketObject::from_uri(&uri_a, &serde_json::to_vec(&alias_collection).unwrap())
+            .is_ok()
+    );
+
+    // 3. Sub-millisecond timestamp precision preserved when ordering createdAt / updatedAt.
+    let regressed = PubkyMarketCollection::new(
+        OWNER.into(),
+        1,
+        "2026-01-01T00:00:00.0009Z".into(),
+        "2026-01-01T00:00:00.0001Z".into(),
+        "vault".into(),
+        "The Vault".into(),
+        "Curated archive pieces.".into(),
+        vec![],
+        None,
+    );
+    let err =
+        PubkyMarketObject::from_uri(&uri_a, &serde_json::to_vec(&regressed).unwrap()).unwrap_err();
+    assert!(
+        err.contains("updatedAt must not precede createdAt"),
+        "{err}"
+    );
+
+    let ordered = PubkyMarketCollection::new(
+        OWNER.into(),
+        1,
+        "2026-01-01T00:00:00.0001Z".into(),
+        "2026-01-01T00:00:00.0009Z".into(),
+        "vault".into(),
+        "The Vault".into(),
+        "Curated archive pieces.".into(),
+        vec![],
+        None,
+    );
+    assert!(PubkyMarketObject::from_uri(&uri_a, &serde_json::to_vec(&ordered).unwrap()).is_ok());
+}
+
+#[test]
 fn shop_announcement_and_listing_stock_controls_round_trip_and_drop_deferred_fg10() {
     let mut shop_json: Value =
         serde_json::from_str(include_str!("../test-vectors/seeds/shop.json")).unwrap();

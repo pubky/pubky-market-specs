@@ -223,7 +223,9 @@ pub fn build_drop(owner_pubky: &str, drop: JsValue) -> Result<DropResult, String
 
 /// Builds a collection record. The path ID equals the record's `collectionId`
 /// (a marketplace entity id chosen by the seller), written at
-/// `/pub/pubky.app/marketplace/v1/collections/<collectionId>.json`.
+/// `/pub/pubky.app/marketplace/v1/collections/<collectionId>.json`. Throws
+/// when `collection.ownerPubky` does not name the same key as `owner_pubky`
+/// (compared by decoded key bytes, so alias spellings of the same key match).
 #[wasm_bindgen(js_name = buildCollection)]
 pub fn build_collection(
     owner_pubky: &str,
@@ -235,6 +237,9 @@ pub fn build_collection(
 
     let collection_id = collection.collection_id.clone();
     collection.validate(Some(&collection_id))?;
+    if !crate::models::marketplace::same_pubky(&owner, &collection.owner_pubky) {
+        return Err("Validation Error: ownerPubky must match the collection path's owner".into());
+    }
 
     let path = PubkyMarketCollection::create_path(&collection_id);
     let meta = Meta::from_object(Some(&collection_id), &owner, path);

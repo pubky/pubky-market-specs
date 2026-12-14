@@ -154,6 +154,7 @@ Every record lives under the `pubky.app` app directory of its owner's homeserver
 **Validation Notes:**
 
 - A path under `marketplace/v1/collections/:collection_id.json` parses to `Resource::Collection(collection_id)` (wasm resource `marketplace/v1/collections`); paths missing `.json` or with an empty ID parse as `Unknown`.
+- When read from a URI (`PubkyMarketObject::from_uri`) or built for an owner's path (wasm `buildCollection`), `ownerPubky` must name the same key as the path's owner (compared by decoded 32 bytes, so alias spellings of the same key match).
 
 ---
 
@@ -662,7 +663,8 @@ Envelope:
 
 1. **Timestamp IDs:** 13-character Crockford Base32 strings derived from timestamps (in microseconds).
 2. **Hash IDs:** First half of the bytes from the resulting Blake3-hashed strings encoded in Crockford Base32.
-3. **URLs:** All URLs must pass standard validation.
+3. **URLs and Pubky URIs:** All URLs must pass standard validation. Pubky marketplace v1 URIs (`pubky://<pubky>/pub/pubky.app/marketplace/v1/...`) and public Locks policy URIs (`pubky://<pubky>/pub/locks.app/....json`) must use normalized path segments with no empty, `.`, or `..` segments so the parsed URL path cannot escape the required directory.
+4. **ISO-8601 / RFC 3339 datetimes:** Explicit offset (`Z` or `±HH:MM`) with optional fractional seconds up to 9 digits (nanoseconds). Ordering rules (such as `updatedAt` not preceding `createdAt` and `endsAt` strictly following `startsAt`) compare instants at full accepted nanosecond precision after offset normalization.
 
 ---
 

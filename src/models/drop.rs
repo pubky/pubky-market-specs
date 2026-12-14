@@ -1,6 +1,6 @@
 use crate::{
     models::marketplace::{
-        marketplace_media_prefix, parse_rfc3339_millis, validate_base_record, validate_entity_id,
+        marketplace_media_prefix, parse_rfc3339_instant, validate_base_record, validate_entity_id,
         validate_marketplace_uri, MARKETPLACE_SCHEMA_VERSION,
     },
     traits::{HasIdPath, Validatable},
@@ -271,10 +271,10 @@ impl Validatable for PubkyMarketDrop {
         }
         ensure_unique(self.media.iter().map(String::as_str), "drop media entries")?;
 
-        let starts = parse_rfc3339_millis(&self.starts_at)
+        let starts = parse_rfc3339_instant(&self.starts_at)
             .map_err(|e| format!("Validation Error: startsAt {e}"))?;
         if let Some(ends_at) = &self.ends_at {
-            let ends = parse_rfc3339_millis(ends_at)
+            let ends = parse_rfc3339_instant(ends_at)
                 .map_err(|e| format!("Validation Error: endsAt {e}"))?;
             if ends <= starts {
                 return Err("Validation Error: endsAt must be strictly after startsAt".into());

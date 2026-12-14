@@ -973,6 +973,99 @@ describe("pubky-market-specs", () => {
         assert.throws(() => buildCollection(OTTO, { ...collectionBody(), ...badPatch }));
       }
     });
+
+    it("should reject coverMediaUrl path traversal and dot/empty segments across URI fields", () => {
+      for (const badCover of [
+        `pubky://${OTTO}/pub/pubky.app/marketplace/v1/../../files/item`,
+        `pubky://${OTTO}/pub/pubky.app/marketplace/v1/media/../../../files/item`,
+        `pubky://${OTTO}/pub/pubky.app/marketplace/v1/./media/cover_01`,
+        `pubky://${OTTO}/pub/pubky.app/marketplace/v1/media/../cover_01`,
+        `pubky://${OTTO}/pub/pubky.app/marketplace/v1/media//cover_01`,
+        `pubky://${OTTO}/pub/pubky.app/marketplace/v1/media/`,
+      ]) {
+        assert.throws(
+          () => buildCollection(OTTO, { ...collectionBody(), coverMediaUrl: badCover }),
+          /coverMediaUrl must be a Pubky marketplace v1 URI/,
+          badCover
+        );
+        assert.throws(
+          () => PubkyMarketCollection.fromJson({ ...collectionBody(), coverMediaUrl: badCover }),
+          /coverMediaUrl must be a Pubky marketplace v1 URI/,
+          badCover
+        );
+      }
+
+      const shopWithTraversal = {
+        ...seed("shop"),
+        avatarUrl: `pubky://${OTTO}/pub/pubky.app/marketplace/v1/../../files/item`,
+      };
+      assert.throws(() => buildShop(shopWithTraversal.ownerPubky, shopWithTraversal));
+
+      const listingWithMediaTraversal = structuredClone(seed("listing-digital-lock"));
+      listingWithMediaTraversal.listingId = "";
+      listingWithMediaTraversal.media[0].url =
+        `pubky://${listingWithMediaTraversal.ownerPubky}/pub/pubky.app/marketplace/v1/media/../../../files/item`;
+      assert.throws(() => buildListing(listingWithMediaTraversal.ownerPubky, listingWithMediaTraversal));
+
+      const listingWithLockTraversal = structuredClone(seed("listing-digital-lock"));
+      listingWithLockTraversal.listingId = "";
+      listingWithLockTraversal.digitalLock.policyUri =
+        `pubky://${listingWithLockTraversal.ownerPubky}/pub/locks.app/../../pubky.app/files/item.json`;
+      assert.throws(() => buildListing(listingWithLockTraversal.ownerPubky, listingWithLockTraversal));
+
+      const dropWithTraversal = structuredClone(seed("drop"));
+      dropWithTraversal.media = [
+        `pubky://${dropWithTraversal.ownerPubky}/pub/pubky.app/marketplace/v1/media/../../../files/item`,
+      ];
+      assert.throws(() => buildDrop(dropWithTraversal.ownerPubky, dropWithTraversal));
+    });
+
+    it("should require buildCollection ownerPubky to match the path owner via same_pubky", () => {
+      // Seller A path (OTTO) with seller B record owner (RIO) must throw.
+      assert.throws(
+        () => buildCollection(OTTO, { ...collectionBody(), ownerPubky: RIO }),
+        /ownerPubky must match the collection path's owner/
+      );
+
+      // One-bit neighbour of OTTO is a distinct key and must throw.
+      const ottoNeighbour = OTTO.slice(0, -1) + "y";
+      assert.throws(
+        () => buildCollection(OTTO, { ...collectionBody(), ownerPubky: ottoNeighbour }),
+        /ownerPubky must match the collection path's owner/
+      );
+
+      // Alias spelling of OTTO (unused trailing bits changed) names the same key and passes.
+      const ottoAlias = OTTO.slice(0, -1) + "t";
+      const fromAliasOwner = buildCollection(OTTO, { ...collectionBody(), ownerPubky: ottoAlias });
+      assert.strictEqual(fromAliasOwner.meta.url, buildMarketUri(OTTO, "collection", "summer"));
+      const fromAliasPath = buildCollection(ottoAlias, collectionBody());
+      assert.strictEqual(fromAliasPath.collection.toJson().ownerPubky, OTTO);
+    });
+
+    it("should preserve sub-millisecond precision when ordering collection timestamps", () => {
+      for (const [createdAt, updatedAt] of [
+        ["2026-01-01T00:00:00.0009Z", "2026-01-01T00:00:00.0001Z"],
+        ["2026-01-01T00:00:00.000000002Z", "2026-01-01T00:00:00.000000001Z"],
+        ["2026-01-01T02:00:00.0009+02:00", "2026-01-01T00:00:00.0001Z"],
+      ]) {
+        assert.throws(
+          () => buildCollection(OTTO, { ...collectionBody(), createdAt, updatedAt }),
+          /updatedAt must not precede createdAt/
+        );
+        assert.throws(
+          () => PubkyMarketCollection.fromJson({ ...collectionBody(), createdAt, updatedAt }),
+          /updatedAt must not precede createdAt/
+        );
+      }
+
+      for (const [createdAt, updatedAt] of [
+        ["2026-01-01T00:00:00.0001Z", "2026-01-01T00:00:00.0009Z"],
+        ["2026-01-01T00:00:00.0001Z", "2026-01-01T00:00:00.000100000Z"],
+      ]) {
+        const built = buildCollection(OTTO, { ...collectionBody(), createdAt, updatedAt });
+        assert.strictEqual(built.collection.toJson().updatedAt, updatedAt);
+      }
+    });
   });
 
 
