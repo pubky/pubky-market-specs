@@ -1,6 +1,6 @@
 use crate::{
     models::marketplace::{
-        marketplace_media_prefix, parse_rfc3339_millis, validate_base_record, validate_entity_id,
+        marketplace_media_prefix, parse_rfc3339_instant, validate_base_record, validate_entity_id,
         validate_hex_hash, validate_locks_uri, validate_marketplace_uri, PubkyMarketLocation,
         PubkyMarketMoney, MARKETPLACE_SCHEMA_VERSION, MAX_SAFE_INTEGER,
     },
@@ -58,6 +58,10 @@ const MAX_ATTRIBUTES: usize = 20;
 const MAX_ATTRIBUTE_KEY_LENGTH: usize = 40;
 const MAX_ATTRIBUTE_VALUE_LENGTH: usize = 80;
 const MAX_ATTRIBUTE_VALUES_PER_KEY: usize = 10;
+/// Minimum value for per-order listing quantity cap (`maxQuantityPerOrder`).
+pub const MIN_MAX_QUANTITY_PER_ORDER: i64 = 1;
+/// Maximum value for per-order listing quantity cap (`maxQuantityPerOrder`).
+pub const MAX_MAX_QUANTITY_PER_ORDER: i64 = 100;
 
 fn default_true() -> bool {
     true
@@ -105,6 +109,50 @@ pub enum PubkyMarketFulfillmentMethod {
     /// Carrier delivery. Distinct from `physical`, which still requires package
     /// facts and a shipping option. A listing may offer `shipping` alone.
     Shipping,
+}
+
+/// How much remaining-stock detail the seller wants public projections to
+/// reveal for a listing. Mirrors [`crate::PubkyMarketDropStockDisplay`]:
+/// this is the seller's declared policy; enforcement is server-side.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum PubkyMarketListingStockDisplay {
+    Exact,
+    Bands,
+    Hidden,
+}
+
+impl PubkyMarketListingStockDisplay {
+    /// Wire-format snake_case value (`"exact"`, `"bands"`, `"hidden"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Bands => "bands",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+impl From<crate::PubkyMarketDropStockDisplay> for PubkyMarketListingStockDisplay {
+    fn from(value: crate::PubkyMarketDropStockDisplay) -> Self {
+        match value {
+            crate::PubkyMarketDropStockDisplay::Exact => Self::Exact,
+            crate::PubkyMarketDropStockDisplay::Bands => Self::Bands,
+            crate::PubkyMarketDropStockDisplay::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<PubkyMarketListingStockDisplay> for crate::PubkyMarketDropStockDisplay {
+    fn from(value: PubkyMarketListingStockDisplay) -> Self {
+        match value {
+            PubkyMarketListingStockDisplay::Exact => Self::Exact,
+            PubkyMarketListingStockDisplay::Bands => Self::Bands,
+            PubkyMarketListingStockDisplay::Hidden => Self::Hidden,
+        }
+    }
 }
 
 /// Media attachment type.
@@ -331,9 +379,9 @@ impl PubkyMarketListingSale {
             } => {
                 starting_price.validate_positive("sale startingPrice")?;
                 minimum_increment.validate_positive("sale minimumIncrement")?;
-                let starts = parse_rfc3339_millis(starts_at)
+                let starts = parse_rfc3339_instant(starts_at)
                     .map_err(|e| format!("Validation Error: sale startsAt {e}"))?;
-                let ends = parse_rfc3339_millis(ends_at)
+                let ends = parse_rfc3339_instant(ends_at)
                     .map_err(|e| format!("Validation Error: sale endsAt {e}"))?;
                 if ends <= starts {
                     return Err("Validation Error: auction end must follow its start".into());
@@ -819,6 +867,16 @@ pub struct PubkyMarketListing {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipping_zones: Option<Vec<PubkyMarketShippingZone>>,
+    /// Optional per-order maximum unit quantity cap (`1..=100`). Enforced on
+    /// checkout and offers; not a Sybil-resistant lifetime per-buyer cap.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_quantity_per_order: Option<i64>,
+    /// Optional seller-declared stock-visibility policy (`exact`, `bands`, or
+    /// `hidden`). Absent defaults to `exact`; enforcement is server-side.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_display: Option<PubkyMarketListingStockDisplay>,
 }
 
 impl PubkyMarketListing {
@@ -879,6 +937,8 @@ impl PubkyMarketListing {
             adult_only,
             shipping_profile_id: None,
             shipping_zones: None,
+            max_quantity_per_order: None,
+            stock_display: None,
         }
         .sanitize()
     }
@@ -896,6 +956,19 @@ impl PubkyMarketListing {
             ..self
         }
         .sanitize()
+    }
+
+    /// Sets the per-order quantity cap (`1..=100`) and declared stock display policy.
+    pub fn with_stock_controls(
+        self,
+        max_quantity_per_order: Option<i64>,
+        stock_display: Option<PubkyMarketListingStockDisplay>,
+    ) -> Self {
+        Self {
+            max_quantity_per_order,
+            stock_display,
+            ..self
+        }
     }
 }
 
@@ -1283,6 +1356,14 @@ impl Validatable for PubkyMarketListing {
 
         if let Some(package) = &self.package {
             package.validate()?;
+        }
+
+        if let Some(limit) = self.max_quantity_per_order {
+            if !(MIN_MAX_QUANTITY_PER_ORDER..=MAX_MAX_QUANTITY_PER_ORDER).contains(&limit) {
+                return Err(format!(
+                    "Validation Error: maxQuantityPerOrder must be between {MIN_MAX_QUANTITY_PER_ORDER} and {MAX_MAX_QUANTITY_PER_ORDER}"
+                ));
+            }
         }
 
         Ok(())
@@ -2272,5 +2353,56 @@ mod tests {
         inline_zone.name = "  United States  ".to_string();
         let listing = valid_listing().with_shipping_zones(None, Some(vec![inline_zone]));
         assert_eq!(listing.shipping_zones.unwrap()[0].name, "United States");
+    }
+
+    #[test]
+    fn stock_controls_default_to_absent_and_roundtrip_when_set() {
+        let listing = valid_listing();
+        let value = serde_json::to_value(&listing).unwrap();
+        assert!(value.get("maxQuantityPerOrder").is_none());
+        assert!(value.get("stockDisplay").is_none());
+
+        for (limit, display, wire) in [
+            (1, PubkyMarketListingStockDisplay::Exact, "exact"),
+            (5, PubkyMarketListingStockDisplay::Bands, "bands"),
+            (100, PubkyMarketListingStockDisplay::Hidden, "hidden"),
+        ] {
+            let controlled = valid_listing().with_stock_controls(Some(limit), Some(display));
+            let id = controlled.listing_id.clone();
+            controlled
+                .validate(Some(&id))
+                .expect("valid stock controls");
+            let val = serde_json::to_value(&controlled).unwrap();
+            assert_eq!(val["maxQuantityPerOrder"], limit);
+            assert_eq!(val["stockDisplay"], wire);
+            assert_eq!(display.as_str(), wire);
+            let json = serde_json::to_string(&controlled).unwrap();
+            let parsed =
+                <PubkyMarketListing as Validatable>::try_from(json.as_bytes(), &id).unwrap();
+            assert_eq!(parsed, controlled);
+        }
+    }
+
+    #[test]
+    fn stock_controls_reject_out_of_bounds_limit_and_unknown_display() {
+        for bad_limit in [0, -1, 101, MAX_SAFE_INTEGER] {
+            let listing = valid_listing().with_stock_controls(Some(bad_limit), None);
+            assert!(
+                listing.validate(None).is_err(),
+                "maxQuantityPerOrder {bad_limit} must be rejected"
+            );
+        }
+
+        let listing = valid_listing();
+        let id = listing.listing_id.clone();
+        let mut value = serde_json::to_value(&listing).unwrap();
+        value["maxQuantityPerOrder"] = serde_json::json!(2.5);
+        let json = serde_json::to_string(&value).unwrap();
+        assert!(<PubkyMarketListing as Validatable>::try_from(json.as_bytes(), &id).is_err());
+
+        let mut value = serde_json::to_value(&listing).unwrap();
+        value["stockDisplay"] = serde_json::json!("precise");
+        let json = serde_json::to_string(&value).unwrap();
+        assert!(<PubkyMarketListing as Validatable>::try_from(json.as_bytes(), &id).is_err());
     }
 }

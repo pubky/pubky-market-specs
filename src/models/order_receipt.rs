@@ -1,6 +1,6 @@
 use crate::{
     models::marketplace::{
-        parse_rfc3339_millis, validate_base_record, validate_entity_id, validate_pubky,
+        parse_rfc3339_instant, validate_base_record, validate_entity_id, validate_pubky,
         validate_uuid, PubkyMarketMoney, MAX_SAFE_INTEGER,
     },
     traits::{HasIdPath, Validatable},
@@ -294,7 +294,8 @@ impl Validatable for PubkyMarketOrderReceipt {
 
         self.total.validate_positive("total")?;
 
-        parse_rfc3339_millis(&self.paid_at).map_err(|e| format!("Validation Error: paidAt {e}"))?;
+        parse_rfc3339_instant(&self.paid_at)
+            .map_err(|e| format!("Validation Error: paidAt {e}"))?;
 
         validate_attestation_field(&self.receipt_attestation, "receiptAttestation")?;
 

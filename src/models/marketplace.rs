@@ -219,11 +219,56 @@ pub(crate) fn validate_hex_hash(value: &str, field: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn is_uri_path_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '-'
+fn is_uri_segment_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'
+}
+
+fn validate_pubky_uri_segments(tail: &str) -> bool {
+    !tail.is_empty()
+        && tail.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.chars().all(is_uri_segment_char)
+        })
+}
+
+fn validate_normalized_pubky_path(
+    value: &str,
+    host: &str,
+    raw_path: &str,
+    required_prefix: &[&str],
+) -> bool {
+    let Ok(parsed_url) = url::Url::parse(value) else {
+        return false;
+    };
+    if parsed_url.scheme() != "pubky"
+        || parsed_url.host_str() != Some(host)
+        || parsed_url.port().is_some()
+        || !parsed_url.username().is_empty()
+        || parsed_url.password().is_some()
+        || parsed_url.query().is_some()
+        || parsed_url.fragment().is_some()
+        || parsed_url.path() != raw_path
+    {
+        return false;
+    }
+    let Some(segments) = parsed_url.path_segments() else {
+        return false;
+    };
+    let segments: Vec<&str> = segments.collect();
+    segments.len() > required_prefix.len()
+        && segments[..required_prefix.len()] == *required_prefix
+        && segments[required_prefix.len()..]
+            .iter()
+            .all(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
 }
 
 /// Validates a `pubky://<pubky>/pub/pubky.app/marketplace/v1/...` URI.
+///
+/// Rejects dot segments (`.` / `..`), empty segments, and any path whose
+/// URL-normalized form differs from the raw path or escapes
+/// `/pub/pubky.app/marketplace/v1/`.
 pub(crate) fn validate_marketplace_uri(value: &str, field: &str) -> Result<(), String> {
     let error = format!("Validation Error: {field} must be a Pubky marketplace v1 URI");
     let rest = value.strip_prefix(PROTOCOL).ok_or_else(|| error.clone())?;
@@ -234,13 +279,29 @@ pub(crate) fn validate_marketplace_uri(value: &str, field: &str) -> Result<(), S
     let tail = path
         .strip_prefix(expected_prefix.as_str())
         .ok_or_else(|| error.clone())?;
-    if tail.is_empty() || !tail.chars().all(is_uri_path_char) {
+    if !validate_pubky_uri_segments(tail)
+        || !validate_normalized_pubky_path(
+            value,
+            host,
+            path,
+            &[
+                PUBLIC_PATH.trim_matches('/'),
+                APP_PATH.trim_matches('/'),
+                "marketplace",
+                "v1",
+            ],
+        )
+    {
         return Err(error);
     }
     Ok(())
 }
 
 /// Validates a `pubky://<pubky>/pub/locks.app/....json` URI.
+///
+/// Rejects dot segments (`.` / `..`), empty segments, empty `.json` stems,
+/// and any path whose URL-normalized form differs from the raw path or
+/// escapes `/pub/locks.app/`.
 pub(crate) fn validate_locks_uri(value: &str, field: &str) -> Result<(), String> {
     let error = format!("Validation Error: {field} must be a public Locks policy URI");
     let rest = value.strip_prefix(PROTOCOL).ok_or_else(|| error.clone())?;
@@ -251,7 +312,21 @@ pub(crate) fn validate_locks_uri(value: &str, field: &str) -> Result<(), String>
         .strip_prefix("/pub/locks.app/")
         .ok_or_else(|| error.clone())?;
     let stem = tail.strip_suffix(".json").ok_or_else(|| error.clone())?;
-    if stem.is_empty() || !tail.chars().all(is_uri_path_char) {
+    let last_segment_stem = tail
+        .rsplit('/')
+        .next()
+        .and_then(|segment| segment.strip_suffix(".json"))
+        .unwrap_or("");
+    if stem.is_empty()
+        || last_segment_stem.is_empty()
+        || !validate_pubky_uri_segments(tail)
+        || !validate_normalized_pubky_path(
+            value,
+            host,
+            path,
+            &[PUBLIC_PATH.trim_matches('/'), "locks.app"],
+        )
+    {
         return Err(error);
     }
     Ok(())
@@ -301,19 +376,30 @@ pub(crate) fn validate_base_record(
     if !(1..=MAX_SAFE_INTEGER).contains(&revision) {
         return Err("Validation Error: revision must be a positive safe integer".into());
     }
-    let created =
-        parse_rfc3339_millis(created_at).map_err(|e| format!("Validation Error: createdAt {e}"))?;
-    let updated =
-        parse_rfc3339_millis(updated_at).map_err(|e| format!("Validation Error: updatedAt {e}"))?;
+    let created = parse_rfc3339_instant(created_at)
+        .map_err(|e| format!("Validation Error: createdAt {e}"))?;
+    let updated = parse_rfc3339_instant(updated_at)
+        .map_err(|e| format!("Validation Error: updatedAt {e}"))?;
     if updated < created {
         return Err("Validation Error: updatedAt must not precede createdAt".into());
     }
     Ok(())
 }
 
+/// Parsed RFC 3339 / ISO-8601 instant with full accepted nanosecond precision.
+///
+/// Ordered lexicographically by `(epoch_seconds, subsec_nanos)` where
+/// `subsec_nanos` is in `0..1_000_000_000`, so ordering is exact across all
+/// four-digit years (including pre-1970 instants) without `i64` overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rfc3339Instant {
+    pub(crate) epoch_seconds: i64,
+    pub(crate) subsec_nanos: u32,
+}
+
 /// Parses an RFC 3339 / ISO-8601 datetime with an explicit offset
-/// (`Z` or `±HH:MM`) into milliseconds since the UNIX epoch.
-pub(crate) fn parse_rfc3339_millis(value: &str) -> Result<i64, String> {
+/// (`Z` or `±HH:MM`) and up to 9 fractional digits (nanosecond precision).
+pub(crate) fn parse_rfc3339_instant(value: &str) -> Result<Rfc3339Instant, String> {
     let bytes = value.as_bytes();
     let error = "must be an ISO-8601 datetime with offset".to_string();
 
@@ -351,9 +437,9 @@ pub(crate) fn parse_rfc3339_millis(value: &str) -> Result<i64, String> {
         return Err(error);
     }
 
-    // Optional fractional seconds
+    // Optional fractional seconds (1-9 digits, nanosecond precision)
     let mut cursor = 19;
-    let mut millis_fraction = 0i64;
+    let mut subsec_nanos = 0u32;
     if bytes.get(cursor) == Some(&b'.') {
         let fraction_start = cursor + 1;
         let mut fraction_end = fraction_start;
@@ -363,11 +449,8 @@ pub(crate) fn parse_rfc3339_millis(value: &str) -> Result<i64, String> {
         if fraction_end == fraction_start || fraction_end - fraction_start > 9 {
             return Err(error);
         }
-        for (index, byte) in bytes[fraction_start..fraction_end.min(fraction_start + 3)]
-            .iter()
-            .enumerate()
-        {
-            millis_fraction += i64::from(byte - b'0') * 10i64.pow(2 - index as u32);
+        for (index, byte) in bytes[fraction_start..fraction_end].iter().enumerate() {
+            subsec_nanos += u32::from(byte - b'0') * 10u32.pow(8 - index as u32);
         }
         cursor = fraction_end;
     }
@@ -396,7 +479,10 @@ pub(crate) fn parse_rfc3339_millis(value: &str) -> Result<i64, String> {
 
     let days = days_from_civil(year, month, day);
     let epoch_seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds;
-    Ok(epoch_seconds * 1_000 + millis_fraction)
+    Ok(Rfc3339Instant {
+        epoch_seconds,
+        subsec_nanos,
+    })
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -447,15 +533,24 @@ mod tests {
 
     #[test]
     fn test_parse_rfc3339_epoch() {
-        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(
+            parse_rfc3339_instant("1970-01-01T00:00:00Z").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 0,
+                subsec_nanos: 0,
+            }
+        );
     }
 
     #[test]
     fn test_parse_rfc3339_known_timestamp() {
-        // 2024-10-01T00:00:00Z == 1727740800000 ms
+        // 2024-10-01T00:00:00Z == 1727740800 s
         assert_eq!(
-            parse_rfc3339_millis("2024-10-01T00:00:00Z").unwrap(),
-            1_727_740_800_000
+            parse_rfc3339_instant("2024-10-01T00:00:00Z").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 1_727_740_800,
+                subsec_nanos: 0,
+            }
         );
     }
 
@@ -463,42 +558,72 @@ mod tests {
     fn test_parse_rfc3339_with_offset() {
         // +02:00 is two hours earlier in UTC
         assert_eq!(
-            parse_rfc3339_millis("2024-10-01T02:00:00+02:00").unwrap(),
-            1_727_740_800_000
+            parse_rfc3339_instant("2024-10-01T02:00:00+02:00").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 1_727_740_800,
+                subsec_nanos: 0,
+            }
         );
         assert_eq!(
-            parse_rfc3339_millis("2024-09-30T22:00:00-02:00").unwrap(),
-            1_727_740_800_000
+            parse_rfc3339_instant("2024-09-30T22:00:00-02:00").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 1_727_740_800,
+                subsec_nanos: 0,
+            }
         );
     }
 
     #[test]
     fn test_parse_rfc3339_with_fraction() {
         assert_eq!(
-            parse_rfc3339_millis("1970-01-01T00:00:00.123Z").unwrap(),
-            123
+            parse_rfc3339_instant("1970-01-01T00:00:00.123Z").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 0,
+                subsec_nanos: 123_000_000,
+            }
         );
         assert_eq!(
-            parse_rfc3339_millis("1970-01-01T00:00:00.123456Z").unwrap(),
-            123
+            parse_rfc3339_instant("1970-01-01T00:00:00.123456Z").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 0,
+                subsec_nanos: 123_456_000,
+            }
+        );
+        assert_eq!(
+            parse_rfc3339_instant("1970-01-01T00:00:00.123456789Z").unwrap(),
+            Rfc3339Instant {
+                epoch_seconds: 0,
+                subsec_nanos: 123_456_789,
+            }
+        );
+        assert!(
+            parse_rfc3339_instant("2026-01-01T00:00:00.0001Z").unwrap()
+                < parse_rfc3339_instant("2026-01-01T00:00:00.0009Z").unwrap()
+        );
+        assert!(
+            parse_rfc3339_instant("1969-12-31T23:59:59.0001Z").unwrap()
+                < parse_rfc3339_instant("1969-12-31T23:59:59.0009Z").unwrap()
         );
     }
 
     #[test]
     fn test_parse_rfc3339_leap_year() {
-        assert!(parse_rfc3339_millis("2024-02-29T00:00:00Z").is_ok());
-        assert!(parse_rfc3339_millis("2023-02-29T00:00:00Z").is_err());
+        assert!(parse_rfc3339_instant("2024-02-29T00:00:00Z").is_ok());
+        assert!(parse_rfc3339_instant("2023-02-29T00:00:00Z").is_err());
     }
 
     #[test]
     fn test_parse_rfc3339_rejects_invalid() {
-        assert!(parse_rfc3339_millis("2024-13-01T00:00:00Z").is_err());
-        assert!(parse_rfc3339_millis("2024-01-32T00:00:00Z").is_err());
-        assert!(parse_rfc3339_millis("2024-01-01T24:00:00Z").is_err());
-        assert!(parse_rfc3339_millis("2024-01-01T00:00:00").is_err()); // missing offset
-        assert!(parse_rfc3339_millis("2024-01-01 00:00:00Z").is_err()); // missing 'T'
-        assert!(parse_rfc3339_millis("not a date").is_err());
-        assert!(parse_rfc3339_millis("2024-01-01T00:00:00+0200").is_err()); // offset needs colon
+        assert!(parse_rfc3339_instant("2024-13-01T00:00:00Z").is_err());
+        assert!(parse_rfc3339_instant("2024-01-32T00:00:00Z").is_err());
+        assert!(parse_rfc3339_instant("2024-01-01T24:00:00Z").is_err());
+        assert!(parse_rfc3339_instant("2024-01-01T00:00:00").is_err()); // missing offset
+        assert!(parse_rfc3339_instant("2024-01-01 00:00:00Z").is_err()); // missing 'T'
+        assert!(parse_rfc3339_instant("not a date").is_err());
+        assert!(parse_rfc3339_instant("2024-01-01T00:00:00+0200").is_err()); // offset needs colon
+        assert!(parse_rfc3339_instant("2024-01-01T00:00:00.Z").is_err()); // empty fraction
+        assert!(parse_rfc3339_instant("2024-01-01T00:00:00.0000000001Z").is_err());
+        // >9 digits
     }
 
     #[test]
@@ -603,6 +728,10 @@ mod tests {
         let valid = format!("pubky://{owner}/pub/pubky.app/marketplace/v1/media/image_01");
         assert!(validate_marketplace_uri(&valid, "url").is_ok());
 
+        let valid_with_ext =
+            format!("pubky://{owner}/pub/pubky.app/marketplace/v1/media/cover.v1.png");
+        assert!(validate_marketplace_uri(&valid_with_ext, "url").is_ok());
+
         let wrong_app = format!("pubky://{owner}/pub/other.app/marketplace/v1/media/image_01");
         assert!(validate_marketplace_uri(&wrong_app, "url").is_err());
 
@@ -611,6 +740,26 @@ mod tests {
 
         let bad_host = "pubky://short/pub/pubky.app/marketplace/v1/media/image_01";
         assert!(validate_marketplace_uri(bad_host, "url").is_err());
+
+        for bad_tail in [
+            "../../files/item",
+            "media/../../../files/item",
+            "media/../shop.json",
+            "./media/image_01",
+            "media/./image_01",
+            ".",
+            "..",
+            "media/..",
+            "/media/image_01",
+            "media//image_01",
+            "media/",
+        ] {
+            let bad = format!("pubky://{owner}/pub/pubky.app/marketplace/v1/{bad_tail}");
+            assert!(
+                validate_marketplace_uri(&bad, "url").is_err(),
+                "marketplace URI {bad} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -624,6 +773,22 @@ mod tests {
 
         let empty_stem = format!("pubky://{owner}/pub/locks.app/.json");
         assert!(validate_locks_uri(&empty_stem, "policyUri").is_err());
+
+        for bad_tail in [
+            "../../pubky.app/files/item.json",
+            "policies/../other.json",
+            "./policies/standard.json",
+            "policies/./standard.json",
+            "policies//standard.json",
+            "policies/.json",
+            "/policies/standard.json",
+        ] {
+            let bad = format!("pubky://{owner}/pub/locks.app/{bad_tail}");
+            assert!(
+                validate_locks_uri(&bad, "policyUri").is_err(),
+                "locks URI {bad} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -651,6 +816,58 @@ mod tests {
             "2025-01-01T00:00:00Z",
         )
         .is_err());
+
+        // Sub-millisecond ordering: updatedAt precedes createdAt within the same millisecond
+        assert!(validate_base_record(
+            1,
+            "collection",
+            "collection",
+            owner,
+            1,
+            "2026-01-01T00:00:00.0009Z",
+            "2026-01-01T00:00:00.0001Z",
+        )
+        .is_err());
+        assert!(validate_base_record(
+            1,
+            "collection",
+            "collection",
+            owner,
+            1,
+            "2026-01-01T00:00:00.000000002Z",
+            "2026-01-01T00:00:00.000000001Z",
+        )
+        .is_err());
+        assert!(validate_base_record(
+            1,
+            "collection",
+            "collection",
+            owner,
+            1,
+            "2026-01-01T02:00:00.0009+02:00",
+            "2026-01-01T00:00:00.0001Z",
+        )
+        .is_err());
+        assert!(validate_base_record(
+            1,
+            "collection",
+            "collection",
+            owner,
+            1,
+            "2026-01-01T00:00:00.0001Z",
+            "2026-01-01T00:00:00.0009Z",
+        )
+        .is_ok());
+        assert!(validate_base_record(
+            1,
+            "collection",
+            "collection",
+            owner,
+            1,
+            "2026-01-01T00:00:00.0001Z",
+            "2026-01-01T00:00:00.000100000Z",
+        )
+        .is_ok());
 
         // wrong schema version
         assert!(validate_base_record(

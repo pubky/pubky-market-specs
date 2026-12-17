@@ -6,12 +6,13 @@ The normative description of every record is [SPEC.md](SPEC.md).
 
 ## Wire format
 
-Shipping profiles, and the optional `shippingProfileId`, `shippingZones` and `shipsToCountries` members, are additions with no counterpart in `pubky-app-specs`: records without them keep the bytes below, and readers that predate them ignore the members. Records keep the paths and JSON of the marketplace records in `pubky-app-specs` `0.6.2-marketplace.16` ([BitcoinErrorLog/pubky-app-specs](https://github.com/BitcoinErrorLog/pubky-app-specs), tag `v0.6.2-marketplace.16`, rev `5ef6e31e`). For records that carry none of those additions, both libraries accept or reject alike, except that this crate rejects a review whose `subjectPubky` is the same key as its record owner (`ownerPubky`) or as the owner of the path it is read from or built for, which `pubky-app-specs` accepts. For accepted input they write the same bytes, derive the same IDs and verify the same attestations. Only Rust and TypeScript names change, to the `PubkyMarket` form.
+Shipping profiles, collections, and the optional `announcement`, `maxQuantityPerOrder`, `stockDisplay`, `shippingProfileId`, `shippingZones` and `shipsToCountries` members are additions with no counterpart in `pubky-app-specs`: records without them keep the bytes below, and readers that predate them ignore the additive members. Records keep the paths and JSON of the marketplace records in `pubky-app-specs` `0.6.2-marketplace.16` ([BitcoinErrorLog/pubky-app-specs](https://github.com/BitcoinErrorLog/pubky-app-specs), tag `v0.6.2-marketplace.16`, rev `5ef6e31e`). For records that carry none of those additions, both libraries accept or reject alike, except that this crate rejects a review whose `subjectPubky` is the same key as its record owner (`ownerPubky`) or as the owner of the path it is read from or built for, which `pubky-app-specs` accepts. For accepted input they write the same bytes, derive the same IDs and verify the same attestations. Only Rust and TypeScript names change, to the `PubkyMarket` form.
 
 | Record | Path | Rust type | npm builder |
 |---|---|---|---|
 | Shop | `/pub/pubky.app/marketplace/v1/shop.json` | `PubkyMarketShop` | `buildShop` |
 | Listing | `/pub/pubky.app/marketplace/v1/listings/{timestamp id}` | `PubkyMarketListing` | `buildListing` |
+| Collection | `/pub/pubky.app/marketplace/v1/collections/{collection id}.json` | `PubkyMarketCollection` | `buildCollection` |
 | Shipping profile | `/pub/pubky.app/marketplace/v1/shipping_profiles/{profile id}` | `PubkyMarketShippingProfile` | `buildShippingProfile` |
 | Drop | `/pub/pubky.app/marketplace/v1/drops/{drop id}` | `PubkyMarketDrop` | `buildDrop` |
 | Review | `/pub/pubky.app/marketplace/v1/reviews/{hash id}` | `PubkyMarketReview` | `buildReview` |
@@ -48,7 +49,14 @@ match PubkyMarketObject::from_uri(&uri, blob)? {
 
 The `openapi` feature derives `utoipa::ToSchema` for the record types.
 
-Version `0.3.0` adds `pub source: Option<PubkyMarketShippingProfileSource>` to `PubkyMarketShippingProfile`. Because `PubkyMarketShippingProfile` is an exhaustive public struct, existing Rust struct literals must add `source: None`. JSON serialization and deserialization remain backward-compatible (`schemaVersion` stays `1`): payloads from `0.2.0` that omit `source` deserialize with `source: None`, and `None` is omitted when serializing.
+Version `0.3.0` adds:
+
+- `pub source: Option<PubkyMarketShippingProfileSource>` on `PubkyMarketShippingProfile`, plus closed-world `PubkyMarketShippingRate::FlatFreeOver` and `PubkyMarketShippingRate::PerItemFreeOver` threshold rates, `quote_shipping_v2`, `quote_all_shipping_rates_v2`, and `bitcoin_rail_discount_minor` (`src/test_fixtures/shipping-quotes-v2.json`). Legacy `quote_shipping` / `quote_all_shipping_rates` fail closed (`SHIPPING_SUBTOTAL_REQUIRED`) on threshold rates, and `0.2.0` readers fail closed on the new `pricing` tags.
+- `PubkyMarketCollection` (`/pub/pubky.app/marketplace/v1/collections/{id}.json`, `Resource::Collection`, `PubkyMarketObject::Collection`) with optional `slug`, `sortOrder`, and `rule` (`listing_ids` vs `tags`).
+- `pub announcement: Option<PubkyMarketShopAnnouncement>` on `PubkyMarketShop`.
+- `pub max_quantity_per_order: Option<i64>` and `pub stock_display: Option<PubkyMarketListingStockDisplay>` on `PubkyMarketListing`.
+
+Because `PubkyMarketShippingProfile`, `PubkyMarketShop`, and `PubkyMarketListing` are exhaustive public structs, existing Rust struct literals must populate the new `Option` fields (`None`). JSON serialization and deserialization remain backward-compatible (`schemaVersion` stays `1`): `0.2.0` payloads omit the new fields and deserialize with `None`, and `None` values are omitted on serialization.
 
 ## npm
 
@@ -64,7 +72,7 @@ const listingUri = buildMarketUri(sellerPubky, "listing", listingId);
 const claims = verifyPurchaseAttestation(reviewJson);
 ```
 
-Every `build*` function takes the owner's pubky and the record as a camelCase object, sanitizes and validates it, derives its ID where it has one, and returns `{ <record>, meta }` with `meta.id`, `meta.path` and `meta.url`. The record fields are `shop`, `listing`, `drop`, `review`, `review_response`, `watchlist`, `order_receipt` and `shipping_profile`. `buildMarketUri(owner, kind, id?)` covers every kind in the table above (`shop`, `listing`, `drop`, `review`, `review_response`, `watchlist`, `order_receipt`, `shipping_profile`, `attestor_profile`, `attestor_annotation`) and concatenates exactly as the per-kind builders of `pubky-app-specs` do: singletons ignore `id`, the other kinds require one, and neither the owner nor the id is validated. `parseMarketUri(uri)` returns `{ user_id, resource, resource_id }` as `parse_uri` does for Market records, and `unknown` for any other `pubky.app` path. The package also exports the shipping quote functions `quoteShipping`, `quoteAllShippingRates` and `legacyShippingOption` (see [SPEC.md](SPEC.md#pubkymarketshippingprofile)), `parsePurchaseAttestation`, `verifyPurchaseAttestation`, `itemCountKey`, `sellerRatingKey`, `priceDecade`, `priceWeight`, `parseOrderReceiptAttestation`, `verifyOrderReceiptAttestation`, `parseDropEditionAttestation`, `verifyDropEditionAttestation`, `verifyAttestorProfile` and `verifyAttestorAnnotation`.
+Every `build*` function takes the owner's pubky and the record as a camelCase object, sanitizes and validates it, derives its ID where it has one, and returns `{ <record>, meta }` with `meta.id`, `meta.path` and `meta.url`. The record fields are `shop`, `listing`, `collection`, `drop`, `review`, `review_response`, `watchlist`, `order_receipt` and `shipping_profile`. `buildMarketUri(owner, kind, id?)` covers every kind in the table above (`shop`, `listing`, `collection`, `drop`, `review`, `review_response`, `watchlist`, `order_receipt`, `shipping_profile`, `attestor_profile`, `attestor_annotation`) and concatenates exactly as the per-kind builders of `pubky-app-specs` do: singletons ignore `id`, the other kinds require one, and neither the owner nor the id is validated. `parseMarketUri(uri)` returns `{ user_id, resource, resource_id }` as `parse_uri` does for Market records, and `unknown` for any other `pubky.app` path. The package also exports the shipping quote functions `quoteShipping`, `quoteAllShippingRates`, `quoteShippingV2`, `quoteAllShippingRatesV2`, `bitcoinRailDiscountMinor` and `legacyShippingOption` (see [SPEC.md](SPEC.md#pubkymarketshippingprofile)), `parsePurchaseAttestation`, `verifyPurchaseAttestation`, `itemCountKey`, `sellerRatingKey`, `priceDecade`, `priceWeight`, `parseOrderReceiptAttestation`, `verifyOrderReceiptAttestation`, `parseDropEditionAttestation`, `verifyDropEditionAttestation`, `verifyAttestorProfile` and `verifyAttestorAnnotation`.
 
 ## Names in pubky-app-specs
 

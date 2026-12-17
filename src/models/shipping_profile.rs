@@ -1,7 +1,7 @@
 use crate::{
     models::listing::PubkyMarketShippingOption,
     models::marketplace::{
-        parse_rfc3339_millis, validate_base_record, validate_entity_id, PubkyMarketMoney,
+        parse_rfc3339_instant, validate_base_record, validate_entity_id, PubkyMarketMoney,
         MAX_SAFE_INTEGER,
     },
     traits::{HasIdPath, Validatable},
@@ -31,6 +31,8 @@ const MAX_SOURCE_PROVIDER_LENGTH: usize = 32;
 const MAX_SOURCE_EXTERNAL_ID_LENGTH: usize = 256;
 /// The most units one shipping group may quote.
 pub const MAX_SHIPPING_GROUP_UNITS: i64 = 1_000_000;
+/// Maximum basis points (`100.00%`) for rail discount calculations.
+pub const MAX_DISCOUNT_BPS: i64 = 10_000;
 
 fn validate_country_code(code: &str, field: &str) -> Result<(), String> {
     if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()) {
@@ -97,6 +99,32 @@ pub enum PubkyMarketShippingRate {
         estimated_min_days: i64,
         estimated_max_days: i64,
     },
+    /// One charge per shipping group, or `0` when the group's post-coupon
+    /// merchandise subtotal (before any Bitcoin-rail discount) is at least
+    /// `free_over_minor`. Closed-world variant so v0.2.0 readers fail closed.
+    #[serde(rename_all = "camelCase")]
+    FlatFreeOver {
+        rate_id: String,
+        label: String,
+        amount_minor: i64,
+        free_over_minor: i64,
+        estimated_min_days: i64,
+        estimated_max_days: i64,
+    },
+    /// `first_minor` for the first unit plus `additional_minor` for each
+    /// further unit of the shipping group, or `0` when the group's post-coupon
+    /// merchandise subtotal (before any Bitcoin-rail discount) is at least
+    /// `free_over_minor`. Closed-world variant so v0.2.0 readers fail closed.
+    #[serde(rename_all = "camelCase")]
+    PerItemFreeOver {
+        rate_id: String,
+        label: String,
+        first_minor: i64,
+        additional_minor: i64,
+        free_over_minor: i64,
+        estimated_min_days: i64,
+        estimated_max_days: i64,
+    },
 }
 
 impl PubkyMarketShippingRate {
@@ -105,16 +133,20 @@ impl PubkyMarketShippingRate {
         match self {
             Self::Free { rate_id, .. }
             | Self::Flat { rate_id, .. }
-            | Self::PerItem { rate_id, .. } => rate_id,
+            | Self::PerItem { rate_id, .. }
+            | Self::FlatFreeOver { rate_id, .. }
+            | Self::PerItemFreeOver { rate_id, .. } => rate_id,
         }
     }
 
     /// The label shown to the buyer.
     pub fn label(&self) -> &str {
         match self {
-            Self::Free { label, .. } | Self::Flat { label, .. } | Self::PerItem { label, .. } => {
-                label
-            }
+            Self::Free { label, .. }
+            | Self::Flat { label, .. }
+            | Self::PerItem { label, .. }
+            | Self::FlatFreeOver { label, .. }
+            | Self::PerItemFreeOver { label, .. } => label,
         }
     }
 
@@ -135,61 +167,57 @@ impl PubkyMarketShippingRate {
                 estimated_min_days,
                 estimated_max_days,
                 ..
+            }
+            | Self::FlatFreeOver {
+                estimated_min_days,
+                estimated_max_days,
+                ..
+            }
+            | Self::PerItemFreeOver {
+                estimated_min_days,
+                estimated_max_days,
+                ..
             } => (*estimated_min_days, *estimated_max_days),
         }
     }
 
-    /// What one unit costs under this rate, in minor units.
+    /// What one unit costs under this rate before any threshold waiver, in minor units.
     pub fn first_item_minor(&self) -> i64 {
         match self {
             Self::Free { .. } => 0,
-            Self::Flat { amount_minor, .. } => *amount_minor,
-            Self::PerItem { first_minor, .. } => *first_minor,
+            Self::Flat { amount_minor, .. } | Self::FlatFreeOver { amount_minor, .. } => {
+                *amount_minor
+            }
+            Self::PerItem { first_minor, .. } | Self::PerItemFreeOver { first_minor, .. } => {
+                *first_minor
+            }
         }
     }
 
-    fn sanitize(self) -> Self {
+    /// The post-coupon group merchandise subtotal threshold at or above which
+    /// this rate charges `0`, if it is a threshold rate.
+    pub fn free_over_minor(&self) -> Option<i64> {
         match self {
-            Self::Free {
-                rate_id,
-                label,
-                estimated_min_days,
-                estimated_max_days,
-            } => Self::Free {
-                rate_id,
-                label: label.trim().to_string(),
-                estimated_min_days,
-                estimated_max_days,
-            },
-            Self::Flat {
-                rate_id,
-                label,
-                amount_minor,
-                estimated_min_days,
-                estimated_max_days,
-            } => Self::Flat {
-                rate_id,
-                label: label.trim().to_string(),
-                amount_minor,
-                estimated_min_days,
-                estimated_max_days,
-            },
-            Self::PerItem {
-                rate_id,
-                label,
-                first_minor,
-                additional_minor,
-                estimated_min_days,
-                estimated_max_days,
-            } => Self::PerItem {
-                rate_id,
-                label: label.trim().to_string(),
-                first_minor,
-                additional_minor,
-                estimated_min_days,
-                estimated_max_days,
-            },
+            Self::FlatFreeOver {
+                free_over_minor, ..
+            }
+            | Self::PerItemFreeOver {
+                free_over_minor, ..
+            } => Some(*free_over_minor),
+            Self::Free { .. } | Self::Flat { .. } | Self::PerItem { .. } => None,
         }
+    }
+
+    fn sanitize(mut self) -> Self {
+        let label = match &mut self {
+            Self::Free { label, .. }
+            | Self::Flat { label, .. }
+            | Self::PerItem { label, .. }
+            | Self::FlatFreeOver { label, .. }
+            | Self::PerItemFreeOver { label, .. } => label,
+        };
+        *label = label.trim().to_string();
+        self
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -202,8 +230,15 @@ impl PubkyMarketShippingRate {
         }
         let amounts: &[i64] = match self {
             Self::Free { .. } => &[],
-            Self::Flat { amount_minor, .. } => &[*amount_minor],
+            Self::Flat { amount_minor, .. } | Self::FlatFreeOver { amount_minor, .. } => {
+                &[*amount_minor]
+            }
             Self::PerItem {
+                first_minor,
+                additional_minor,
+                ..
+            }
+            | Self::PerItemFreeOver {
                 first_minor,
                 additional_minor,
                 ..
@@ -213,6 +248,14 @@ impl PubkyMarketShippingRate {
             if !(0..=MAX_SAFE_INTEGER).contains(amount) {
                 return Err(
                     "Validation Error: shipping rate amounts must be non-negative safe integers"
+                        .into(),
+                );
+            }
+        }
+        if let Some(free_over_minor) = self.free_over_minor() {
+            if !(1..=MAX_SAFE_INTEGER).contains(&free_over_minor) {
+                return Err(
+                    "Validation Error: shipping rate freeOverMinor must be a positive safe integer"
                         .into(),
                 );
             }
@@ -368,7 +411,7 @@ impl PubkyMarketShippingProfileSource {
                 "Validation Error: source.externalId must be 1-{MAX_SOURCE_EXTERNAL_ID_LENGTH} characters, without control characters or surrounding whitespace"
             ));
         }
-        parse_rfc3339_millis(&self.synced_at)
+        parse_rfc3339_instant(&self.synced_at)
             .map_err(|e| format!("Validation Error: source.syncedAt {e}"))?;
         Ok(())
     }
@@ -613,6 +656,13 @@ pub enum PubkyMarketShippingQuoteError {
     InvalidDestination,
     /// The unit count is outside `1..=MAX_SHIPPING_GROUP_UNITS`.
     InvalidQuantity,
+    /// The group merchandise subtotal is outside `0..=MAX_SAFE_INTEGER`.
+    InvalidSubtotal,
+    /// Legacy `quote_shipping` / `quote_all_shipping_rates` cannot price a
+    /// `flat_free_over` or `per_item_free_over` rate without a group subtotal.
+    SubtotalRequired,
+    /// The rate itself carries out-of-range amounts or a non-positive threshold.
+    InvalidRate,
     /// The destination is excluded, or no zone covers it.
     NotShipped,
     /// The zone has no rate with the requested id.
@@ -627,6 +677,9 @@ impl PubkyMarketShippingQuoteError {
         match self {
             Self::InvalidDestination => "INVALID_DESTINATION",
             Self::InvalidQuantity => "INVALID_QUANTITY",
+            Self::InvalidSubtotal => "INVALID_SUBTOTAL",
+            Self::SubtotalRequired => "SHIPPING_SUBTOTAL_REQUIRED",
+            Self::InvalidRate => "INVALID_SHIPPING_RATE",
             Self::NotShipped => "SHIPPING_UNAVAILABLE_TO_COUNTRY",
             Self::UnknownRate => "UNKNOWN_SHIPPING_RATE",
             Self::Overflow => "SHIPPING_OVERFLOW",
@@ -641,6 +694,33 @@ impl std::fmt::Display for PubkyMarketShippingQuoteError {
 }
 
 impl std::error::Error for PubkyMarketShippingQuoteError {}
+
+/// Why a Bitcoin-rail discount calculation could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PubkyMarketDiscountError {
+    /// The post-coupon merchandise subtotal is outside `0..=MAX_SAFE_INTEGER`.
+    InvalidSubtotal,
+    /// The discount basis points are outside `0..=MAX_DISCOUNT_BPS`.
+    InvalidDiscountBps,
+}
+
+impl PubkyMarketDiscountError {
+    /// Stable error code for cross-language conformance and service refusals.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidSubtotal => "INVALID_SUBTOTAL",
+            Self::InvalidDiscountBps => "INVALID_DISCOUNT_BPS",
+        }
+    }
+}
+
+impl std::fmt::Display for PubkyMarketDiscountError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for PubkyMarketDiscountError {}
 
 /// The zone that serves `destination`: an excluded country is never served;
 /// an explicit country wins over `restOfWorld`; a country no zone covers is
@@ -662,14 +742,71 @@ pub fn shipping_zone_for_destination<'a>(
         .ok_or(PubkyMarketShippingQuoteError::NotShipped)
 }
 
+fn validate_rate_amounts(
+    rate: &PubkyMarketShippingRate,
+) -> Result<(), PubkyMarketShippingQuoteError> {
+    let valid_non_negative = |value: i64| (0..=MAX_SAFE_INTEGER).contains(&value);
+    let valid_positive = |value: i64| (1..=MAX_SAFE_INTEGER).contains(&value);
+    let ok = match rate {
+        PubkyMarketShippingRate::Free { .. } => true,
+        PubkyMarketShippingRate::Flat { amount_minor, .. } => valid_non_negative(*amount_minor),
+        PubkyMarketShippingRate::PerItem {
+            first_minor,
+            additional_minor,
+            ..
+        } => valid_non_negative(*first_minor) && valid_non_negative(*additional_minor),
+        PubkyMarketShippingRate::FlatFreeOver {
+            amount_minor,
+            free_over_minor,
+            ..
+        } => valid_non_negative(*amount_minor) && valid_positive(*free_over_minor),
+        PubkyMarketShippingRate::PerItemFreeOver {
+            first_minor,
+            additional_minor,
+            free_over_minor,
+            ..
+        } => {
+            valid_non_negative(*first_minor)
+                && valid_non_negative(*additional_minor)
+                && valid_positive(*free_over_minor)
+        }
+    };
+    if !ok {
+        return Err(PubkyMarketShippingQuoteError::InvalidRate);
+    }
+    Ok(())
+}
+
+fn per_item_charge(
+    first_minor: i64,
+    additional_minor: i64,
+    units: i64,
+) -> Result<i64, PubkyMarketShippingQuoteError> {
+    let amount_minor = (units - 1)
+        .checked_mul(additional_minor)
+        .and_then(|additional| additional.checked_add(first_minor))
+        .ok_or(PubkyMarketShippingQuoteError::Overflow)?;
+    if !(0..=MAX_SAFE_INTEGER).contains(&amount_minor) {
+        return Err(PubkyMarketShippingQuoteError::Overflow);
+    }
+    Ok(amount_minor)
+}
+
 fn quote_rate(
     zone: &PubkyMarketShippingZone,
     rate: &PubkyMarketShippingRate,
     units: i64,
+    group_subtotal_minor: Option<i64>,
 ) -> Result<PubkyMarketShippingQuote, PubkyMarketShippingQuoteError> {
     if !(1..=MAX_SHIPPING_GROUP_UNITS).contains(&units) {
         return Err(PubkyMarketShippingQuoteError::InvalidQuantity);
     }
+    if let Some(subtotal) = group_subtotal_minor {
+        if !(0..=MAX_SAFE_INTEGER).contains(&subtotal) {
+            return Err(PubkyMarketShippingQuoteError::InvalidSubtotal);
+        }
+    }
+    validate_rate_amounts(rate)?;
     let amount_minor = match rate {
         PubkyMarketShippingRate::Free { .. } => 0,
         PubkyMarketShippingRate::Flat { amount_minor, .. } => *amount_minor,
@@ -677,14 +814,35 @@ fn quote_rate(
             first_minor,
             additional_minor,
             ..
-        } => (units - 1)
-            .checked_mul(*additional_minor)
-            .and_then(|additional| additional.checked_add(*first_minor))
-            .ok_or(PubkyMarketShippingQuoteError::Overflow)?,
+        } => per_item_charge(*first_minor, *additional_minor, units)?,
+        PubkyMarketShippingRate::FlatFreeOver {
+            amount_minor,
+            free_over_minor,
+            ..
+        } => {
+            let subtotal =
+                group_subtotal_minor.ok_or(PubkyMarketShippingQuoteError::SubtotalRequired)?;
+            if subtotal >= *free_over_minor {
+                0
+            } else {
+                *amount_minor
+            }
+        }
+        PubkyMarketShippingRate::PerItemFreeOver {
+            first_minor,
+            additional_minor,
+            free_over_minor,
+            ..
+        } => {
+            let subtotal =
+                group_subtotal_minor.ok_or(PubkyMarketShippingQuoteError::SubtotalRequired)?;
+            if subtotal >= *free_over_minor {
+                0
+            } else {
+                per_item_charge(*first_minor, *additional_minor, units)?
+            }
+        }
     };
-    if !(0..=MAX_SAFE_INTEGER).contains(&amount_minor) {
-        return Err(PubkyMarketShippingQuoteError::Overflow);
-    }
     let (estimated_min_days, estimated_max_days) = rate.estimated_days();
     Ok(PubkyMarketShippingQuote {
         zone_id: zone.zone_id.clone(),
@@ -699,6 +857,10 @@ fn quote_rate(
 /// Quotes one shipping group of `units` units to `destination` under the
 /// rate `rate_id` of the zone that serves it. A group is the lines of one
 /// seller order that share one profile (or one listing's inline zones).
+///
+/// Fails closed with [`PubkyMarketShippingQuoteError::SubtotalRequired`] when
+/// `rate_id` is a `flat_free_over` or `per_item_free_over` rate; callers that
+/// support threshold rates must use [`quote_shipping_v2`].
 pub fn quote_shipping(
     zones: &[PubkyMarketShippingZone],
     excluded_countries: &[String],
@@ -712,11 +874,15 @@ pub fn quote_shipping(
         .iter()
         .find(|rate| rate.rate_id() == rate_id)
         .ok_or(PubkyMarketShippingQuoteError::UnknownRate)?;
-    quote_rate(zone, rate, units)
+    quote_rate(zone, rate, units, None)
 }
 
 /// Quotes every rate of the zone that serves `destination`, in the zone's
 /// order, for the buyer's rate choice.
+///
+/// Fails closed with [`PubkyMarketShippingQuoteError::SubtotalRequired`] if
+/// any rate in the zone is a `flat_free_over` or `per_item_free_over` rate;
+/// callers that support threshold rates must use [`quote_all_shipping_rates_v2`].
 pub fn quote_all_shipping_rates(
     zones: &[PubkyMarketShippingZone],
     excluded_countries: &[String],
@@ -724,10 +890,79 @@ pub fn quote_all_shipping_rates(
     units: i64,
 ) -> Result<Vec<PubkyMarketShippingQuote>, PubkyMarketShippingQuoteError> {
     let zone = shipping_zone_for_destination(zones, excluded_countries, destination)?;
+    if !(1..=MAX_SHIPPING_GROUP_UNITS).contains(&units) {
+        return Err(PubkyMarketShippingQuoteError::InvalidQuantity);
+    }
     zone.rates
         .iter()
-        .map(|rate| quote_rate(zone, rate, units))
+        .map(|rate| quote_rate(zone, rate, units, None))
         .collect()
+}
+
+/// Quotes one shipping group of `units` units to `destination` under the
+/// rate `rate_id` of the zone that serves it, evaluating `freeOverMinor`
+/// thresholds per shipping group on `group_subtotal_minor` (`FG8 = a`:
+/// post-coupon group merchandise subtotal, before any Bitcoin-rail discount).
+pub fn quote_shipping_v2(
+    zones: &[PubkyMarketShippingZone],
+    excluded_countries: &[String],
+    destination: &str,
+    rate_id: &str,
+    units: i64,
+    group_subtotal_minor: i64,
+) -> Result<PubkyMarketShippingQuote, PubkyMarketShippingQuoteError> {
+    let zone = shipping_zone_for_destination(zones, excluded_countries, destination)?;
+    let rate = zone
+        .rates
+        .iter()
+        .find(|rate| rate.rate_id() == rate_id)
+        .ok_or(PubkyMarketShippingQuoteError::UnknownRate)?;
+    quote_rate(zone, rate, units, Some(group_subtotal_minor))
+}
+
+/// Quotes every rate of the zone that serves `destination`, in the zone's
+/// order, evaluating `freeOverMinor` thresholds per shipping group on
+/// `group_subtotal_minor` (`FG8 = a`: post-coupon group merchandise subtotal,
+/// before any Bitcoin-rail discount).
+pub fn quote_all_shipping_rates_v2(
+    zones: &[PubkyMarketShippingZone],
+    excluded_countries: &[String],
+    destination: &str,
+    units: i64,
+    group_subtotal_minor: i64,
+) -> Result<Vec<PubkyMarketShippingQuote>, PubkyMarketShippingQuoteError> {
+    let zone = shipping_zone_for_destination(zones, excluded_countries, destination)?;
+    if !(1..=MAX_SHIPPING_GROUP_UNITS).contains(&units) {
+        return Err(PubkyMarketShippingQuoteError::InvalidQuantity);
+    }
+    if !(0..=MAX_SAFE_INTEGER).contains(&group_subtotal_minor) {
+        return Err(PubkyMarketShippingQuoteError::InvalidSubtotal);
+    }
+    zone.rates
+        .iter()
+        .map(|rate| quote_rate(zone, rate, units, Some(group_subtotal_minor)))
+        .collect()
+}
+
+/// Computes the instant Bitcoin-rail discount (`FG8 = a`):
+/// `floor(post_coupon_merchandise_minor * bitcoin_discount_bps / 10_000)`
+/// using checked `i128` arithmetic.
+///
+/// The discount applies strictly to post-coupon merchandise and NEVER to
+/// shipping. Shipping thresholds (`freeOverMinor`) are evaluated before this
+/// discount is applied.
+pub fn bitcoin_rail_discount_minor(
+    post_coupon_merchandise_minor: i64,
+    bitcoin_discount_bps: i64,
+) -> Result<i64, PubkyMarketDiscountError> {
+    if !(0..=MAX_SAFE_INTEGER).contains(&post_coupon_merchandise_minor) {
+        return Err(PubkyMarketDiscountError::InvalidSubtotal);
+    }
+    if !(0..=MAX_DISCOUNT_BPS).contains(&bitcoin_discount_bps) {
+        return Err(PubkyMarketDiscountError::InvalidDiscountBps);
+    }
+    let product = i128::from(post_coupon_merchandise_minor) * i128::from(bitcoin_discount_bps);
+    Ok((product / i128::from(MAX_DISCOUNT_BPS)) as i64)
 }
 
 #[cfg(test)]
@@ -1275,6 +1510,228 @@ mod tests {
                 serde_json::from_value(case["zones"].clone()).unwrap();
             let option = legacy_shipping_option(&zones, &asset, "legacy", "Shipping").unwrap();
             assert_eq!(serde_json::to_value(option).unwrap(), case["expected"]);
+        }
+    }
+
+    fn vectors_v2() -> serde_json::Value {
+        serde_json::from_str(include_str!("../test_fixtures/shipping-quotes-v2.json"))
+            .expect("shipping v2 vectors parse")
+    }
+
+    #[test]
+    fn threshold_rates_validate_sanitize_and_reject_invalid_bounds() {
+        let flat_over = |amount_minor, free_over_minor| PubkyMarketShippingRate::FlatFreeOver {
+            rate_id: "bad".into(),
+            label: "Bad".into(),
+            amount_minor,
+            free_over_minor,
+            estimated_min_days: 1,
+            estimated_max_days: 2,
+        };
+        let per_over = |first_minor, additional_minor, free_over_minor| {
+            PubkyMarketShippingRate::PerItemFreeOver {
+                rate_id: "bad".into(),
+                label: "Bad".into(),
+                first_minor,
+                additional_minor,
+                free_over_minor,
+                estimated_min_days: 1,
+                estimated_max_days: 2,
+            }
+        };
+
+        let mut p = profile();
+        p.zones = vec![PubkyMarketShippingZone {
+            zone_id: "us".into(),
+            name: "United States".into(),
+            countries: vec!["US".into()],
+            rest_of_world: false,
+            rates: vec![
+                PubkyMarketShippingRate::FlatFreeOver {
+                    rate_id: "std".into(),
+                    label: "  Standard  ".into(),
+                    amount_minor: 799,
+                    free_over_minor: 5000,
+                    estimated_min_days: 3,
+                    estimated_max_days: 7,
+                },
+                PubkyMarketShippingRate::PerItemFreeOver {
+                    rate_id: "per".into(),
+                    label: "  Per Item  ".into(),
+                    first_minor: 499,
+                    additional_minor: 250,
+                    free_over_minor: 7500,
+                    estimated_min_days: 2,
+                    estimated_max_days: 5,
+                },
+            ],
+        }];
+        let blob = serde_json::to_vec(&p).unwrap();
+        let parsed = <PubkyMarketShippingProfile as Validatable>::try_from(&blob, "printful")
+            .expect("valid threshold profile");
+        assert_eq!(parsed.zones[0].rates[0].label(), "Standard");
+        assert_eq!(parsed.zones[0].rates[0].free_over_minor(), Some(5000));
+        assert_eq!(parsed.zones[0].rates[1].label(), "Per Item");
+        assert_eq!(parsed.zones[0].rates[1].free_over_minor(), Some(7500));
+
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["zones"][0]["rates"][0]["pricing"], "flat_free_over");
+        assert_eq!(value["zones"][0]["rates"][0]["freeOverMinor"], 5000);
+        assert_eq!(
+            value["zones"][0]["rates"][1]["pricing"],
+            "per_item_free_over"
+        );
+        assert_eq!(value["zones"][0]["rates"][1]["freeOverMinor"], 7500);
+
+        let invalid_rates = [
+            flat_over(500, 0),
+            flat_over(500, -1),
+            flat_over(500, MAX_SAFE_INTEGER + 1),
+            flat_over(-1, 5000),
+            per_over(500, 100, 0),
+            per_over(500, 100, MAX_SAFE_INTEGER + 1),
+            per_over(500, -1, 5000),
+        ];
+        for bad_rate in invalid_rates {
+            let mut bad = p.clone();
+            bad.zones[0].rates = vec![bad_rate.clone()];
+            let blob = serde_json::to_vec(&bad).unwrap();
+            assert!(
+                <PubkyMarketShippingProfile as Validatable>::try_from(&blob, "printful").is_err(),
+                "{bad_rate:?} must be rejected by profile validation"
+            );
+            assert_eq!(
+                quote_shipping_v2(&bad.zones, &[], "US", "bad", 1, 10_000),
+                Err(PubkyMarketShippingQuoteError::InvalidRate),
+                "{bad_rate:?} must fail closed in quote_shipping_v2"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_v2_vectors_hold() {
+        let doc = vectors_v2();
+        for (name, set) in doc["zoneSets"].as_object().unwrap() {
+            let set: ZoneSet = serde_json::from_value(set.clone()).unwrap();
+            let mut candidate = profile();
+            candidate.zones = set.zones;
+            candidate.excluded_countries = set.excluded_countries;
+            let blob = serde_json::to_vec(&candidate).unwrap();
+            assert!(
+                <PubkyMarketShippingProfile as Validatable>::try_from(&blob, "printful").is_ok(),
+                "v2 zone set {name} is a valid profile"
+            );
+        }
+        let check = |res: Result<serde_json::Value, PubkyMarketShippingQuoteError>,
+                     case: &serde_json::Value| {
+            let actual = res.map_err(|e| e.code().to_string());
+            assert_eq!(actual, expected_result(&case["expected"]), "{case}");
+        };
+        let quotes = doc["quotes"].as_array().unwrap();
+        assert!(quotes.len() >= 60);
+        for c in quotes {
+            let s = zone_set(&doc, c["zones"].as_str().unwrap());
+            let r = quote_shipping_v2(
+                &s.zones,
+                &s.excluded_countries,
+                c["destination"].as_str().unwrap(),
+                c["rateId"].as_str().unwrap(),
+                c["units"].as_i64().unwrap(),
+                c["groupSubtotalMinor"].as_i64().unwrap(),
+            )
+            .map(|q| serde_json::to_value(q).unwrap());
+            check(r, c);
+        }
+        for c in doc["allRates"].as_array().unwrap() {
+            let s = zone_set(&doc, c["zones"].as_str().unwrap());
+            let r = quote_all_shipping_rates_v2(
+                &s.zones,
+                &s.excluded_countries,
+                c["destination"].as_str().unwrap(),
+                c["units"].as_i64().unwrap(),
+                c["groupSubtotalMinor"].as_i64().unwrap(),
+            )
+            .map(|q| serde_json::json!({ "quotes": q }));
+            check(r, c);
+        }
+        for c in doc["v1FailClosed"]["quotes"].as_array().unwrap() {
+            let s = zone_set(&doc, c["zones"].as_str().unwrap());
+            let r = quote_shipping(
+                &s.zones,
+                &s.excluded_countries,
+                c["destination"].as_str().unwrap(),
+                c["rateId"].as_str().unwrap(),
+                c["units"].as_i64().unwrap(),
+            )
+            .map(|q| serde_json::to_value(q).unwrap());
+            check(r, c);
+        }
+        for c in doc["v1FailClosed"]["allRates"].as_array().unwrap() {
+            let s = zone_set(&doc, c["zones"].as_str().unwrap());
+            let r = quote_all_shipping_rates(
+                &s.zones,
+                &s.excluded_countries,
+                c["destination"].as_str().unwrap(),
+                c["units"].as_i64().unwrap(),
+            )
+            .map(|q| serde_json::json!({ "quotes": q }));
+            check(r, c);
+        }
+        let asset = PubkyMarketMoney {
+            amount_minor: 0,
+            currency: doc["currency"].as_str().unwrap().to_string(),
+            exponent: doc["exponent"].as_i64().unwrap(),
+        };
+        for c in doc["legacy"].as_array().unwrap() {
+            let s = zone_set(&doc, c["zones"].as_str().unwrap());
+            let opt = legacy_shipping_option(&s.zones, &asset, "legacy", "Shipping").unwrap();
+            assert_eq!(serde_json::to_value(opt).unwrap(), c["expected"]);
+        }
+    }
+
+    #[test]
+    fn shared_v2_fg8_stacking_and_bitcoin_discount_vectors_hold() {
+        let doc = vectors_v2();
+        for c in doc["bitcoinRailDiscount"].as_array().unwrap() {
+            let actual = bitcoin_rail_discount_minor(
+                c["postCouponMerchandiseMinor"].as_i64().unwrap(),
+                c["bitcoinDiscountBps"].as_i64().unwrap(),
+            )
+            .map(|d| serde_json::json!({ "discountMinor": d }))
+            .map_err(|e| e.code().to_string());
+            assert_eq!(actual, expected_result(&c["expected"]), "{c}");
+        }
+        for sc in doc["fg8Stacking"].as_array().unwrap() {
+            let mut group_shipping = Vec::new();
+            let mut total_post = 0_i64;
+            for g in sc["groups"].as_array().unwrap() {
+                let post = g["preCouponSubtotalMinor"].as_i64().unwrap()
+                    - g["promoDiscountMinor"].as_i64().unwrap();
+                let s = zone_set(&doc, g["zones"].as_str().unwrap());
+                let q = quote_shipping_v2(
+                    &s.zones,
+                    &s.excluded_countries,
+                    g["destination"].as_str().unwrap(),
+                    g["rateId"].as_str().unwrap(),
+                    g["units"].as_i64().unwrap(),
+                    post,
+                )
+                .unwrap();
+                group_shipping.push(q.amount_minor);
+                total_post = total_post.checked_add(post).unwrap();
+            }
+            let total_ship: i64 = group_shipping.iter().sum();
+            let rail =
+                bitcoin_rail_discount_minor(total_post, sc["bitcoinDiscountBps"].as_i64().unwrap())
+                    .unwrap();
+            let actual = serde_json::json!({
+                "postCouponMerchandiseMinor": total_post,
+                "groupShippingMinor": group_shipping,
+                "totalShippingMinor": total_ship,
+                "railDiscountMinor": rail,
+                "settledTotalMinor": (total_post - rail) + total_ship,
+            });
+            assert_eq!(actual, sc["expected"], "{sc}");
         }
     }
 }

@@ -26,7 +26,8 @@
 
 use crate::{
     models::marketplace::{
-        parse_rfc3339_millis, validate_hex_hash, validate_pubky, PubkyMarketMoney, MAX_SAFE_INTEGER,
+        parse_rfc3339_instant, validate_hex_hash, validate_pubky, PubkyMarketMoney,
+        MAX_SAFE_INTEGER,
     },
     models::marketplace_attestation::{
         base64url_decode, base64url_encode, is_civil_date, zbase32_decode_pubky,
@@ -246,17 +247,17 @@ impl PubkyMarketAttestorProfile {
             {
                 return Err("Validation Error: keys must not repeat a pubky".into());
             }
-            let from = parse_rfc3339_millis(&key.valid_from)
+            let from = parse_rfc3339_instant(&key.valid_from)
                 .map_err(|e| format!("Validation Error: keys.validFrom {e}"))?;
             if let Some(until) = &key.valid_until {
-                let until = parse_rfc3339_millis(until)
+                let until = parse_rfc3339_instant(until)
                     .map_err(|e| format!("Validation Error: keys.validUntil {e}"))?;
                 if until <= from {
                     return Err("Validation Error: keys.validUntil must follow validFrom".into());
                 }
             }
             if let Some(compromised) = &key.compromised_from {
-                let compromised = parse_rfc3339_millis(compromised)
+                let compromised = parse_rfc3339_instant(compromised)
                     .map_err(|e| format!("Validation Error: keys.compromisedFrom {e}"))?;
                 if compromised < from {
                     return Err(

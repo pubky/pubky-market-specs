@@ -1,6 +1,6 @@
 use crate::{
     models::marketplace::{
-        validate_base_record, validate_marketplace_uri, PubkyMarketLocation,
+        parse_rfc3339_instant, validate_base_record, validate_marketplace_uri, PubkyMarketLocation,
         MARKETPLACE_SCHEMA_VERSION,
     },
     models::shipping_profile::validate_country_list,
@@ -27,6 +27,131 @@ const MAX_SHOP_POLICY_LENGTH: usize = 4000;
 const MAX_TRANSACTION_SERVICE_LENGTH: usize = 300;
 const MIN_SHOP_TERM_DAYS: i64 = 1;
 const MAX_SHOP_TERM_DAYS: i64 = 60;
+const MIN_ANNOUNCEMENT_TEXT_LENGTH: usize = 1;
+const MAX_ANNOUNCEMENT_TEXT_LENGTH: usize = 160;
+const MAX_ANNOUNCEMENT_HREF_LENGTH: usize = 512;
+
+/// Rejects C0/C1 controls, Unicode line/paragraph separators (U+2028, U+2029),
+/// and Unicode BiDi control/override/isolate characters in single-line shop
+/// announcements and hrefs.
+fn is_forbidden_announcement_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Portable merchant announcement banner / ticker notice on a shop record.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PubkyMarketShopAnnouncement {
+    /// Announcement copy, trimmed, 1-160 characters without control,
+    /// line-separator, or BiDi override characters.
+    pub text: String,
+    /// Optional destination link: a relative store path (`/path`) or a strict
+    /// lowercase `https://` URL. Clients must additionally enforce exact
+    /// same-origin before navigating to an `https://` `href`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    /// ISO-8601 datetime with offset of the announcement update.
+    pub updated_at: String,
+}
+
+impl PubkyMarketShopAnnouncement {
+    fn sanitize(self) -> Self {
+        Self {
+            text: self.text.trim().to_string(),
+            ..self
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let text_length = self.text.chars().count();
+        if !(MIN_ANNOUNCEMENT_TEXT_LENGTH..=MAX_ANNOUNCEMENT_TEXT_LENGTH).contains(&text_length)
+            || self.text.chars().any(is_forbidden_announcement_char)
+        {
+            return Err(format!(
+                "Validation Error: announcement text must be {MIN_ANNOUNCEMENT_TEXT_LENGTH}-{MAX_ANNOUNCEMENT_TEXT_LENGTH} characters without control, line-separator, or BiDi characters"
+            ));
+        }
+        if let Some(href) = &self.href {
+            validate_announcement_href(href)?;
+        }
+        parse_rfc3339_instant(&self.updated_at)
+            .map_err(|e| format!("Validation Error: announcement updatedAt {e}"))?;
+        Ok(())
+    }
+}
+
+/// Validates an announcement `href`: a relative store path (`/path`, rejecting
+/// protocol-relative `//` and backslashes) or a strict lowercase `https://` URL
+/// with a host and no credentials/userinfo (`@` forbidden in authority), at
+/// most 512 characters.
+fn validate_announcement_href(value: &str) -> Result<(), String> {
+    let length = value.chars().count();
+    if !(1..=MAX_ANNOUNCEMENT_HREF_LENGTH).contains(&length) {
+        return Err(format!(
+            "Validation Error: announcement href must be 1-{MAX_ANNOUNCEMENT_HREF_LENGTH} characters"
+        ));
+    }
+    if value
+        .chars()
+        .any(|c| is_forbidden_announcement_char(c) || c.is_whitespace() || c == '\\')
+    {
+        return Err(
+            "Validation Error: announcement href must not contain whitespace, control characters, BiDi controls, or backslashes"
+                .into(),
+        );
+    }
+    if value.starts_with('/') {
+        if value.starts_with("//") {
+            return Err("Validation Error: announcement href must not be protocol-relative".into());
+        }
+        let parsed = Url::parse(&format!("https://announcement.invalid{value}")).map_err(|_| {
+            "Validation Error: announcement href must be a valid relative path".to_string()
+        })?;
+        if parsed.host_str() != Some("announcement.invalid")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err("Validation Error: announcement href must be a valid relative path".into());
+        }
+        return Ok(());
+    }
+    let rest = value.strip_prefix("https://").ok_or_else(|| {
+        "Validation Error: announcement href must be a relative store path or https:// URL"
+            .to_string()
+    })?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(
+            "Validation Error: announcement href https:// URL must carry a valid host".into(),
+        );
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(
+            "Validation Error: announcement href https:// URL must carry a host and no credentials"
+                .into(),
+        );
+    }
+    let parsed = Url::parse(value).map_err(|_| {
+        "Validation Error: announcement href must be a relative store path or https:// URL"
+            .to_string()
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "Validation Error: announcement href https:// URL must carry a host and no credentials"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 /// Represents a seller's marketplace shop profile (singleton per user).
 ///
@@ -96,6 +221,10 @@ pub struct PubkyMarketShop {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ships_to_countries: Option<Vec<String>>,
+    /// Optional portable merchant announcement banner / ticker notice.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<PubkyMarketShopAnnouncement>,
 }
 
 impl PubkyMarketShop {
@@ -135,6 +264,7 @@ impl PubkyMarketShop {
             delivery_assume_days: None,
             auto_complete_days: None,
             ships_to_countries: None,
+            announcement: None,
         }
         .sanitize()
     }
@@ -155,6 +285,12 @@ impl PubkyMarketShop {
     /// Sets the countries the shop ships to (unique ISO 3166-1 alpha-2 codes).
     pub fn with_ships_to_countries(mut self, ships_to_countries: Option<Vec<String>>) -> Self {
         self.ships_to_countries = ships_to_countries;
+        self
+    }
+
+    /// Sets the shop's portable announcement banner and sanitizes it.
+    pub fn with_announcement(mut self, announcement: Option<PubkyMarketShopAnnouncement>) -> Self {
+        self.announcement = announcement.map(PubkyMarketShopAnnouncement::sanitize);
         self
     }
 }
@@ -245,6 +381,7 @@ impl Validatable for PubkyMarketShop {
             location: self.location.sanitize(),
             shipping_policy: self.shipping_policy.trim().to_string(),
             return_policy: self.return_policy.trim().to_string(),
+            announcement: self.announcement.map(PubkyMarketShopAnnouncement::sanitize),
             ..self
         }
     }
@@ -305,6 +442,9 @@ impl Validatable for PubkyMarketShop {
         }
         if let Some(countries) = &self.ships_to_countries {
             validate_country_list(countries, "shipsToCountries", MAX_SHIPS_TO_COUNTRIES)?;
+        }
+        if let Some(announcement) = &self.announcement {
+            announcement.validate()?;
         }
 
         Ok(())
@@ -638,5 +778,123 @@ mod tests {
         shop.ships_to_countries = None;
         let value = serde_json::to_value(&shop).unwrap();
         assert!(value.get("shipsToCountries").is_none());
+    }
+
+    #[test]
+    fn test_announcement_omitted_when_none_and_roundtrips_when_present() {
+        assert!(serde_json::to_value(valid_shop())
+            .unwrap()
+            .get("announcement")
+            .is_none());
+        let with_rel = valid_shop().with_announcement(Some(PubkyMarketShopAnnouncement {
+            text: "  Free US shipping over $50!  ".into(),
+            href: Some("/?collection=summer-vault&sort=newest".into()),
+            updated_at: "2026-12-14T12:00:00Z".into(),
+        }));
+        assert_eq!(
+            with_rel.announcement.as_ref().unwrap().text,
+            "Free US shipping over $50!"
+        );
+        let json = serde_json::to_vec(&with_rel).unwrap();
+        assert_eq!(
+            <PubkyMarketShop as Validatable>::try_from(&json, "").unwrap(),
+            with_rel
+        );
+
+        for href in [
+            Some("https://shop.example.com/shipping"),
+            Some("https://shop.example.com/@handle"),
+            None,
+        ] {
+            let s = valid_shop().with_announcement(Some(PubkyMarketShopAnnouncement {
+                text: "Store notice".into(),
+                href: href.map(str::to_string),
+                updated_at: "2026-12-14T12:00:00Z".into(),
+            }));
+            s.validate(None).expect("valid announcement");
+            if href.is_none() {
+                assert!(serde_json::to_value(&s).unwrap()["announcement"]
+                    .get("href")
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_announcement_rejects_malformed_text_href_and_timestamp() {
+        let base = |text: &str, href: Option<&str>, updated_at: &str| {
+            valid_shop().with_announcement(Some(PubkyMarketShopAnnouncement {
+                text: text.to_string(),
+                href: href.map(str::to_string),
+                updated_at: updated_at.to_string(),
+            }))
+        };
+
+        for bad_text in [
+            "   ",
+            "line1\nline2",
+            "line1\u{2028}line2",
+            "line1\u{2029}line2",
+            "spoof\u{202E}txt",
+            "bidi\u{2066}iso",
+            &"a".repeat(MAX_ANNOUNCEMENT_TEXT_LENGTH + 1),
+        ] {
+            assert!(
+                base(bad_text, None, "2026-12-14T12:00:00Z")
+                    .validate(None)
+                    .is_err(),
+                "text {bad_text:?} must be rejected"
+            );
+        }
+        assert!(base(
+            &"a".repeat(MAX_ANNOUNCEMENT_TEXT_LENGTH),
+            None,
+            "2026-12-14T12:00:00Z"
+        )
+        .validate(None)
+        .is_ok());
+
+        // Unsafe / invalid href values (XSS, WHATWG slash/scheme differentials,
+        // empty/non-empty userinfo, open redirects, non-https, whitespace/BiDi)
+        for bad_href in [
+            "",
+            "   ",
+            "relative-no-slash",
+            "//evil.example/phish",
+            "/\\evil.example",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "http://shop.example/sale",
+            "HTTPS://shop.example.com/sale",
+            "https:evil.com",
+            "https:/evil.com",
+            "https:///evil.com",
+            "https:////evil.com",
+            "https://",
+            "https://?q=1",
+            "https://@evil.com/sale",
+            "https://:@evil.com/sale",
+            "https://user:pass@shop.example/sale",
+            "https://user@shop.example/sale",
+            " /sale",
+            "/sale\nheader",
+            "/sale\u{202E}x",
+            &format!("/{}", "a".repeat(MAX_ANNOUNCEMENT_HREF_LENGTH)),
+        ] {
+            assert!(
+                base("Sale", Some(bad_href), "2026-12-14T12:00:00Z")
+                    .validate(None)
+                    .is_err(),
+                "href {bad_href:?} must be rejected"
+            );
+        }
+
+        // Invalid updatedAt
+        assert!(base("Sale", None, "2026-12-14T12:00:00")
+            .validate(None)
+            .is_err());
+        assert!(base("Sale", None, "not-a-date").validate(None).is_err());
     }
 }

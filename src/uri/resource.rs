@@ -1,7 +1,8 @@
 use crate::{
     traits::{HasIdPath, HasPath},
-    PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketDrop, PubkyMarketListing,
-    PubkyMarketReview, PubkyMarketReviewResponse, PubkyMarketShippingProfile, PubkyMarketShop,
+    PubkyMarketAttestorAnnotation, PubkyMarketAttestorProfile, PubkyMarketCollection,
+    PubkyMarketDrop, PubkyMarketListing, PubkyMarketReview, PubkyMarketReviewResponse,
+    PubkyMarketShippingProfile, PubkyMarketShop,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -16,6 +17,7 @@ use std::fmt;
 pub enum Resource {
     Shop,
     Listing(String),
+    Collection(String),
     Drop(String),
     MarketplaceReview(String),
     ReviewResponse(String),
@@ -32,6 +34,7 @@ impl fmt::Display for Resource {
         let name = match self {
             Resource::Shop => PubkyMarketShop::PATH_SEGMENT,
             Resource::Listing(_) => PubkyMarketListing::PATH_SEGMENT.trim_end_matches('/'),
+            Resource::Collection(_) => PubkyMarketCollection::PATH_SEGMENT.trim_end_matches('/'),
             Resource::Drop(_) => PubkyMarketDrop::PATH_SEGMENT.trim_end_matches('/'),
             Resource::MarketplaceReview(_) => PubkyMarketReview::PATH_SEGMENT.trim_end_matches('/'),
             Resource::ReviewResponse(_) => {
@@ -56,6 +59,7 @@ impl Resource {
     pub fn id(&self) -> Option<String> {
         match self {
             Resource::Listing(id)
+            | Resource::Collection(id)
             | Resource::Drop(id)
             | Resource::MarketplaceReview(id)
             | Resource::ReviewResponse(id)
